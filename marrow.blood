@@ -3,7 +3,7 @@
 Mod {
     id: "functionalstorage"
     name: "Functional Storage (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     description: "Bulk item, compacting, fluid, ender, and framed drawers, wireless-linked storage controllers, 4,096-slot armory cabinet, linking and configuration tools, and automation upgrades. Unofficial Marrow port of Functional Storage."
     license: "MIT"
     authors: ["MarrowMC"]
@@ -17,9 +17,10 @@ Mod {
         Link { key: "upstream", url: "https://github.com/Buuz135/FunctionalStorage" },
     ]
     has_config_screen: true
+    include_c_tags: true
     namespaces: ["functionalstorage"]
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net]
     hooks: [
