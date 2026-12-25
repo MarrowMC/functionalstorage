@@ -605,7 +605,7 @@ pub fn DrawerNode.can_replace_storage_upgrade(
 pub fn DrawerNode.can_insert_utility_upgrade(d: DrawerNode, slot: u64, new_upg: UpgradeKind) -> bool {
     let sp: BlockSpec = block_spec(d.block_idx)
     if slot >= sp.utility_upgrade_slots.to_u64() || slot >= 3u64 { return false }
-    if new_upg == .None { return true }
+    if new_upg == .None { return false }
     if !upgrade_is_utility(new_upg) { return false }
     if new_upg == .Void {
         let i: u64 = 0u64
@@ -626,6 +626,15 @@ pub struct CtrlSlotRef {
     pub slot: u64
 }
 
+/// Deferred world item drop queued when host drop or component interning is rejected.
+@derive(Copy, Eq)
+pub struct PendingDrop {
+    /// World coordinate where the stack should be dropped.
+    pub pos: BlockCoord
+    /// Item stack awaiting emission.
+    pub stack: FsStack
+}
+
 /// Complete authoritative world state for Functional Storage.
 pub struct FsWorld {
     /// All placed non-armory nodes (drawers, controllers, extensions).
@@ -640,6 +649,8 @@ pub struct FsWorld {
     pub ender: Map<str, EnderEntry>
     /// Persisted broken Armory Cabinet item vaults (keyed by unique `vault_id`).
     pub armory_vaults: Map<u64, Vec<ArmoryEntry>>
+    /// Deferred item drops awaiting retry on a later server tick or reload.
+    pub pending_drops: Vec<PendingDrop>
     /// Monotonic allocator for `armory_vaults` IDs.
     pub next_vault_id: u64
     /// Monotonic allocator for newly placed Ender Drawer frequencies.
@@ -657,6 +668,7 @@ pub fn FsWorld.new() -> FsWorld {
         armory_index: Map.new<BlockCoord, u64>(),
         ender: Map.new<str, EnderEntry>(),
         armory_vaults: Map.new<u64, Vec<ArmoryEntry>>(),
+        pending_drops: Vec.new<PendingDrop>(),
         next_vault_id: 1u64,
         next_freq_seq: 1u64,
         revision: 0u64,
@@ -671,6 +683,7 @@ pub fn FsWorld.clear(mut w: FsWorld) {
     w.armory_index.clear()
     w.ender.clear()
     w.armory_vaults.clear()
+    w.pending_drops.clear()
     w.next_vault_id = 1u64
     w.next_freq_seq = 1u64
     w.revision += 1u64
