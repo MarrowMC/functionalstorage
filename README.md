@@ -25,7 +25,7 @@ An **unofficial Marrow port** of [Functional Storage](https://github.com/Buuz135
 
 ## Build & Test
 
-Requires Marrow `v0.3.8+` (`SDK_SCHEMA_HASH = 0xEFD215AE648041DD`, verified on `bb690a97`) and Blood `0.0.22`:
+Requires Marrow `v0.3.8+` (`SDK_SCHEMA_HASH = 0xEFD215AE648041DD`, verified on `bb690a97`) and Blood `0.0.23`:
 
 ```sh
 marrow check . --strict-wiring
