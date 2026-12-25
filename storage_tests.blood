@@ -517,3 +517,109 @@ test "tool MCP1 codecs: linking_tool colors/glint, config_tool colors, custom_co
     let .Some(cr) = parse_custom_compacting_json(std.bytes.of_str(js).view_of()) else { assert false; return }
     assert cr.rate == 4u32 && cr.upper == content.id_hash_full("minecraft:glowstone")
 }
+
+test "conservation: upgrade slots reject non-upgrades, opaque META_ID_INVALID, and FSW1 pending_drops round-trip" {
+    let ids: IdCatalog = IdCatalog.new()
+    let cfg: FsConfig = FsConfig.defaults()
+    let tp: TagPolicy = TagPolicy.new()
+    let w: FsWorld = FsWorld.new()
+    let meta: FsMetaStore = FsMetaStore.new()
+    let pos: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let ni: u64 = w.put_node(DrawerNode.new(pos, 25u32, content.FACE_NORTH, content.FACE_DOWN)) // spruce_4
+    assert !w.nodes[ni].can_insert_utility_upgrade(0u64, .None)
+
+    let dirt: u64 = content.id_hash_full("minecraft:dirt")
+    let pick: u64 = content.id_hash_full("minecraft:diamond_pickaxe")
+    let paper: u64 = content.id_hash_full("minecraft:paper")
+    let inv: [FsStack; 36] = [FsStack.empty(); 36]
+    let sess: ScreenSession = ScreenSession.closed()
+    sess.kind = .Drawer
+    sess.session_id = 1u32
+    sess.player_id = 1u32
+    sess.pos = pos
+
+    // Clicking empty storage/utility upgrade slots with 64 dirt must not void 1 dirt.
+    sess.carried = FsStack.new(dirt, 0u32, 64u16, 64i64)
+    let r1: ClickOutcome = apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_STORAGE_UPG, 0u16, CLICK_LEFT, 0u8, cfg, ids, tp, false)
+    let r2: ClickOutcome = apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_STORAGE_UPG, 0u16, CLICK_RIGHT, 0u8, cfg, ids, tp, false)
+    let r3: ClickOutcome = apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_UTILITY_UPG, 0u16, CLICK_LEFT, 0u8, cfg, ids, tp, false)
+    let r4: ClickOutcome = apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_UTILITY_UPG, 0u16, CLICK_RIGHT, 0u8, cfg, ids, tp, false)
+    assert !r1.changed && !r2.changed && !r3.changed && !r4.changed
+    assert sess.carried.count == 64i64 && sess.carried.item_hash == dirt
+
+    // Clicking occupied storage/utility upgrade slots with count-1 non-upgrade must not swap or void it.
+    w.nodes[ni].storage_upgrades[0u64] = UpgradeSlot.of(.Copper)
+    w.nodes[ni].utility_upgrades[0u64] = UpgradeSlot.of(.Void)
+    sess.carried = FsStack.new(pick, 0u32, 1u16, 1i64)
+    let r5: ClickOutcome = apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_STORAGE_UPG, 0u16, CLICK_LEFT, 0u8, cfg, ids, tp, false)
+    let r6: ClickOutcome = apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_UTILITY_UPG, 0u16, CLICK_LEFT, 0u8, cfg, ids, tp, false)
+    assert !r5.changed && !r6.changed
+    assert sess.carried.item_hash == pick && sess.carried.count == 1i64
+    assert w.nodes[ni].storage_upgrades[0u64].kind == .Copper
+    assert w.nodes[ni].utility_upgrades[0u64].kind == .Void
+
+    // Opaque META_ID_INVALID slot is never picked up, swapped, shift-clicked, or dropped.
+    sess.carried = FsStack.empty()
+    inv[0u64] = FsStack.new(dirt, 0u32, 64u16, 10i64)
+    inv[1u64] = FsStack.new(paper, marrow.META_ID_INVALID, 64u16, 1i64)
+    assert !apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_PLAYER_INV, 1u16, CLICK_LEFT, 0u8, cfg, ids, tp, false).changed
+    assert !apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_PLAYER_INV, 1u16, CLICK_SHIFT_LEFT, 0u8, cfg, ids, tp, false).changed
+    assert !apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_PLAYER_INV, 1u16, CLICK_DROP, 1u8, cfg, ids, tp, false).changed
+    assert !apply_screen_click(mut sess, mut w, mut inv, mut meta, ZONE_PLAYER_INV, 0u16, CLICK_HOTBAR, 1u8, cfg, ids, tp, false).changed
+    assert inv[1u64].meta_id == marrow.META_ID_INVALID && inv[1u64].count == 1i64
+
+    // Mixed 1,000-step GUI click fuzz with upgrades, non-upgrades, and META_ID_INVALID.
+    inv[2u64] = FsStack.new(ids.item_hash(ITM_GOLD_UPGRADE), 0u32, 64u16, 2i64)
+    inv[3u64] = FsStack.new(ids.item_hash(ITM_PULLER_UPGRADE), 0u32, 64u16, 1i64)
+    inv[4u64] = FsStack.new(pick, 0u32, 1u16, 1i64)
+    let total_init: i64 = 10i64 + 1i64 + 2i64 + 1i64 + 1i64 + 2i64
+    let dropped: i64 = 0i64
+    let seed: u64 = 0x6D61_7272_6F77_0001u64
+    let step: u32 = 0u32
+    while step < 1000u32 {
+        let r: u64 = rng_next(mut seed)
+        let zone: u8 = (r % 3u64).to_u8()
+        let slot: u16 = if zone == 0u8 { ((r >> 2u64) % 8u64).to_u16() } else if zone == 1u8 { ((r >> 2u64) % 4u64).to_u16() } else { ((r >> 2u64) % 3u64).to_u16() }
+        let act: u8 = ((r >> 6u64) % 5u64).to_u8()
+        let arg: u8 = if act == CLICK_HOTBAR { ((r >> 10u64) % 5u64).to_u8() } else { ((r >> 10u64) % 2u64).to_u8() }
+        let co: ClickOutcome = apply_screen_click(mut sess, mut w, mut inv, mut meta, zone, slot, act, arg, cfg, ids, tp, false)
+        let di: u64 = 0u64
+        while di < co.drops.len() { dropped += co.drops[di].count; di += 1u64 }
+        let sum: i64 = dropped + sess.carried.count
+        let k: u64 = 0u64
+        while k < 36u64 { sum += inv[k].count; k += 1u64 }
+        let su: u64 = 0u64
+        while su < 4u64 { if !w.nodes[ni].storage_upgrades[su].is_empty() { sum += 1i64 }; su += 1u64 }
+        let uu: u64 = 0u64
+        while uu < 3u64 { if !w.nodes[ni].utility_upgrades[uu].is_empty() { sum += 1i64 }; uu += 1u64 }
+        assert sum == total_init
+        assert inv[1u64].item_hash == paper && inv[1u64].meta_id == marrow.META_ID_INVALID && inv[1u64].count == 1i64
+        step += 1u32
+    }
+
+    // FSW1 keeps header flags == 0 when pending_drops is empty, and round-trips section 7 when non-empty.
+    let empty_ext: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let b0: Vec<u8> = encode_world_save(w, meta, empty_ext)
+    assert wire.get_u16_le(b0.view_of(), 6u64) == 0u16
+    w.pending_drops.push(PendingDrop { pos: pos, stack: FsStack.new(dirt, 7u32, 64u16, 19i64) })
+    let empty_ext2: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let b1: Vec<u8> = encode_world_save(w, meta, empty_ext2)
+    assert wire.get_u16_le(b1.view_of(), 6u64) == FS_SAVE_FLAG_PENDING_DROPS
+    let .Some((dw, _dms, _dext)) = decode_world_save(b1.view_of()) else { assert false; return }
+    let rw: FsWorld = move dw
+    assert rw.pending_drops.len() == 1u64
+    assert rw.pending_drops[0u64].pos == pos
+    assert rw.pending_drops[0u64].stack.item_hash == dirt && rw.pending_drops[0u64].stack.meta_id == 7u32 && rw.pending_drops[0u64].stack.count == 19i64
+    let remap: Map<u32, u32> = Map.new<u32, u32>()
+    remap.insert(7u32, 42u32)
+    remap_world_meta_ids(mut rw, remap)
+    assert rw.pending_drops[0u64].stack.meta_id == 42u32
+
+    // Unknown header flag bit is rejected even with a valid CRC-32.
+    let bad: Vec<u8> = move b0
+    wire.put_u16_le(mut bad.view_of_mut(), 6u64, 2u16)
+    let blen: u64 = bad.len() - 4u64
+    let bcrc: u32 = fs_crc32(bad[0u64..blen])
+    wire.put_u32_le(mut bad.view_of_mut(), blen, bcrc)
+    assert decode_world_save(bad.view_of()).is_none()
+}

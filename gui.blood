@@ -118,6 +118,7 @@ priv fn co_none() -> ClickOutcome {
 @budget(max_heap_allocs: 0)
 pub fn inv_insert_stack(mut inv: [FsStack; 36], stack: FsStack, hotbar_first: bool) -> (FsStack, u64) {
     if stack.is_empty() { return (FsStack.empty(), 0u64) }
+    if stack.meta_id == marrow.META_ID_INVALID { return (stack, 0u64) }
     let rem: i64 = stack.count
     let mask: u64 = 0u64
     let ms: i64 = if stack.max_stack == 0u16 { 64i64 } else { stack.max_stack.to_i64() }
@@ -126,7 +127,7 @@ pub fn inv_insert_stack(mut inv: [FsStack; 36], stack: FsStack, hotbar_first: bo
         let p: u64 = 0u64
         while p < 36u64 && rem > 0i64 {
             let i: u64 = if hotbar_first { p } else { (p + 9u64) % 36u64 }
-            if inv[i].same_item(stack) && inv[i].count < ms {
+            if inv[i].meta_id != marrow.META_ID_INVALID && inv[i].same_item(stack) && inv[i].count < ms {
                 let space: i64 = ms - inv[i].count
                 let add: i64 = if rem < space { rem } else { space }
                 inv[i].count += add
@@ -200,6 +201,7 @@ priv fn click_player_inv_basic(
     let out: ClickOutcome = co_none()
     if slot >= 36u64 { return out }
     let cur: FsStack = inv[slot]
+    if cur.meta_id == marrow.META_ID_INVALID || carried.meta_id == marrow.META_ID_INVALID { return out }
     // Upstream `UpgradeItem.overrideOtherStackedOnMe`: RMB on a count-1 directional/redstone upgrade cycles it!
     if action == CLICK_RIGHT && cur.count == 1i64 {
         let uk: UpgradeKind = ids.upgrade_of(cur.item_hash)
@@ -224,13 +226,22 @@ priv fn click_player_inv_basic(
             carried = FsStack.empty()
             out.changed = true
             out.dirty_inv_mask = 1u64 << slot
-        } else if cur.same_item(carried) && cur.max_stack > 1u16 && cur.count < cur.max_stack.to_i64() {
-            let space: i64 = cur.max_stack.to_i64() - cur.count
-            let add: i64 = if carried.count < space { carried.count } else { space }
-            inv[slot].count += add
-            carried = FsStack.new(carried.item_hash, carried.meta_id, carried.max_stack, carried.count - add)
-            out.changed = true
-            out.dirty_inv_mask = 1u64 << slot
+        } else if cur.same_item(carried) && cur.max_stack > 1u16 && carried.max_stack > 1u16 {
+            let lim_u16: u16 = if cur.max_stack < carried.max_stack { cur.max_stack } else { carried.max_stack }
+            let lim: i64 = lim_u16.to_i64()
+            if cur.count < lim {
+                let space: i64 = lim - cur.count
+                let add: i64 = if carried.count < space { carried.count } else { space }
+                inv[slot] = FsStack.new(cur.item_hash, cur.meta_id, lim_u16, cur.count + add)
+                carried = FsStack.new(carried.item_hash, carried.meta_id, lim_u16, carried.count - add)
+                out.changed = true
+                out.dirty_inv_mask = 1u64 << slot
+            } else {
+                inv[slot] = carried
+                carried = cur
+                out.changed = true
+                out.dirty_inv_mask = 1u64 << slot
+            }
         } else {
             inv[slot] = carried
             carried = cur
@@ -253,11 +264,14 @@ priv fn click_player_inv_basic(
             carried = FsStack.new(carried.item_hash, carried.meta_id, carried.max_stack, carried.count - 1i64)
             out.changed = true
             out.dirty_inv_mask = 1u64 << slot
-        } else if cur.same_item(carried) && cur.count < cur.max_stack.to_i64() {
-            inv[slot].count += 1i64
-            carried = FsStack.new(carried.item_hash, carried.meta_id, carried.max_stack, carried.count - 1i64)
-            out.changed = true
-            out.dirty_inv_mask = 1u64 << slot
+        } else if cur.same_item(carried) {
+            let lim_u16: u16 = if cur.max_stack < carried.max_stack { cur.max_stack } else { carried.max_stack }
+            if cur.count < lim_u16.to_i64() {
+                inv[slot] = FsStack.new(cur.item_hash, cur.meta_id, lim_u16, cur.count + 1i64)
+                carried = FsStack.new(carried.item_hash, carried.meta_id, lim_u16, carried.count - 1i64)
+                out.changed = true
+                out.dirty_inv_mask = 1u64 << slot
+            }
         } else {
             inv[slot] = carried
             carried = cur
@@ -270,6 +284,7 @@ priv fn click_player_inv_basic(
         let hs: u64 = arg.to_u64()
         if hs != slot {
             let tmp: FsStack = inv[hs]
+            if tmp.meta_id == marrow.META_ID_INVALID || tmp == cur { return out }
             inv[hs] = cur
             inv[slot] = tmp
             out.changed = true
@@ -304,6 +319,7 @@ pub fn apply_screen_click(
     tp: TagPolicy,
     armory_cert: bool,
 ) -> ClickOutcome {
+    if sess.carried.meta_id == marrow.META_ID_INVALID { return co_none() }
     let slot: u64 = slot_u16.to_u64()
     if sess.kind == .Drawer {
         let .Some(ni) = w.find_node(sess.pos) else { return co_none() }
@@ -312,6 +328,7 @@ pub fn apply_screen_click(
             if slot >= 36u64 { return co_none() }
             if action == CLICK_SHIFT_LEFT && !inv[slot].is_empty() {
                 let cur: FsStack = inv[slot]
+                if cur.meta_id == marrow.META_ID_INVALID { return co_none() }
                 let uk: UpgradeKind = ids.upgrade_of(cur.item_hash)
                 let out: ClickOutcome = co_none()
                 if upgrade_is_storage(uk) {
@@ -378,6 +395,7 @@ pub fn apply_screen_click(
                     }
                 } else {
                     let ck: UpgradeKind = ids.upgrade_of(sess.carried.item_hash)
+                    if ck == .None || !upgrade_is_storage(ck) { return out }
                     if cur_u.is_empty() {
                         if w.nodes[ni].can_replace_storage_upgrade(slot, ck, cfg, ids, tp) {
                             w.nodes[ni].storage_upgrades[slot] = stack_to_upgrade_slot(sess.carried, ids, meta)
@@ -443,6 +461,7 @@ pub fn apply_screen_click(
                     }
                 } else {
                     let ck: UpgradeKind = ids.upgrade_of(sess.carried.item_hash)
+                    if ck == .None || !upgrade_is_utility(ck) { return out }
                     if cur_u.is_empty() {
                         if w.nodes[ni].can_insert_utility_upgrade(slot, ck) {
                             w.nodes[ni].utility_upgrades[slot] = stack_to_upgrade_slot(sess.carried, ids, meta)
@@ -471,8 +490,8 @@ pub fn apply_screen_click(
             if slot >= 36u64 { return co_none() }
             if action == CLICK_SHIFT_LEFT && !inv[slot].is_empty() {
                 let out: ClickOutcome = co_none()
-                if !armory_cert { return out }
                 let cur: FsStack = inv[slot]
+                if !armory_cert || cur.meta_id == marrow.META_ID_INVALID { return out }
                 let rem: i64 = cur.count
                 while rem > 0i64 {
                     let .Some(fs) = w.armories[ai].first_free_slot(cap) else { break }
@@ -539,6 +558,7 @@ pub fn apply_screen_click(
             if action == CLICK_HOTBAR && arg <= 8u8 {
                 let hs: u64 = arg.to_u64()
                 let hst: FsStack = inv[hs]
+                if hst.meta_id == marrow.META_ID_INVALID { return out }
                 if hst.is_empty() && !cur.is_empty() {
                     inv[hs] = cur
                     let _ = w.armories[ai].set(slot_u16, 0u64, 0u32, cap)
@@ -625,14 +645,14 @@ priv fn gui_item_view(s: FsStack, ids: IdCatalog, ic: ItemCatalog, show_count: b
     let glint: bool = match ids.find_item(s.item_hash) { .Some(ii) => item_spec(ii).glint, .None => false }
     marrow.ItemView {
         id: move id_s,
-        nbt_hash: s.meta_id.to_u64(),
+        nbt_hash: if s.meta_id == marrow.META_ID_INVALID { 0u64 } else { s.meta_id.to_u64() },
         count: cnt,
         max_damage: 0u32,
         damage: 0u32,
         cooldown01: 0.0f32,
         glint: glint,
         is_fluid: false,
-        key: if s.meta_id == 0u32 {
+        key: if s.meta_id == 0u32 || s.meta_id == marrow.META_ID_INVALID {
             s.item_hash
         } else {
             resource.key_new(.Item, content.canonical_fold_id28(s.item_hash), s.meta_id).bits

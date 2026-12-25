@@ -14,6 +14,8 @@ namespace functionalstorage
 pub const FS_SAVE_MAGIC: u32 = 0x3157_5346u32
 /// Current `FSW1` save format version.
 pub const FS_SAVE_VERSION: u16 = 1u16
+/// `FSW1` header flag indicating trailing section 7 (deferred `pending_drops`) is present.
+pub const FS_SAVE_FLAG_PENDING_DROPS: u16 = 1u16
 /// Maximum node/armory/ender/vault entries per section when decoding `FSW1`.
 pub const FS_SAVE_MAX_NODES: u32 = 65_536u32
 /// Maximum embedded `MCP1` blob per stored drawer slot (`32 KiB`).
@@ -856,6 +858,34 @@ pub fn FsMetaStore.sync_intern_for_host(mut ms: FsMetaStore, meta_id: u32) -> u3
     rid
 }
 
+/// Ensures `meta_id` is live on the JVM host, returning `.None` if `meta_id` is
+/// `META_ID_INVALID` or a known Blood-range patch cannot be interned right now.
+pub fn FsMetaStore.try_ensure_live_for_host(mut ms: FsMetaStore, meta_id: u32) -> Option<u32> needs { marrow.WorldWrite } {
+    if meta_id == 0u32 { return .Some(0u32) }
+    if meta_id == marrow.META_ID_INVALID { return .None }
+    let rid: u32 = ms.resolve_id(meta_id)
+    if rid >= component.BLOOD_META_ID_MIN {
+        if !is_fs_meta_id(rid) && !ms.table.contains(rid) { return .Some(meta_id) }
+        if ms.mirror_to_host(rid) { return .Some(rid) }
+        if ms.table.lookup_owned(rid) is .Some((_h, raw)) {
+            let live_id: u32 = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+            if live_id != 0u32 && live_id != marrow.META_ID_INVALID {
+                if live_id != rid && !ms.table.contains(live_id) {
+                    if !ms.table.insert_with_id(live_id, raw.view_of()) {
+                        ms.aliases.insert(live_id, rid)
+                    }
+                }
+                return .Some(live_id)
+            }
+        }
+        return .None
+    }
+    if ms.table.contains(rid) {
+        return .Some(ms.sync_intern_for_host(rid))
+    }
+    .Some(meta_id)
+}
+
 /// Ensures `meta_id` is live on the JVM host before writing a player slot or dropping an item.
 pub fn FsMetaStore.ensure_live_for_host(mut ms: FsMetaStore, meta_id: u32) -> u32 needs { marrow.WorldWrite } {
     if meta_id == 0u32 || meta_id == 0xFFFF_FFFFu32 { return 0u32 }
@@ -939,6 +969,11 @@ pub fn remap_world_meta_ids(mut w: FsWorld, remap: Map<u32, u32>) {
         }
         ej += 1u64
     }
+    let pi: u64 = 0u64
+    while pi < w.pending_drops.len() {
+        w.pending_drops[pi].stack.meta_id = cdc_remap_id(w.pending_drops[pi].stack.meta_id, remap)
+        pi += 1u64
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -949,9 +984,10 @@ pub fn remap_world_meta_ids(mut w: FsWorld, remap: Map<u32, u32>) {
 /// external vanilla `MCP1` patches into a CRC-32-protected `FSW1` v1 blob.
 pub fn encode_world_save(w: FsWorld, ms: FsMetaStore, ext: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let flags: u16 = if w.pending_drops.is_empty() { 0u16 } else { FS_SAVE_FLAG_PENDING_DROPS }
     b.push_u32_le(FS_SAVE_MAGIC)
     b.push_u16_le(FS_SAVE_VERSION)
-    b.push_u16_le(0u16)
+    b.push_u16_le(flags)
     b.push_u64_le(w.next_vault_id)
     b.push_u64_le(w.next_freq_seq)
     b.push_u32_le(ms.next_id)
@@ -1073,6 +1109,22 @@ pub fn encode_world_save(w: FsWorld, ms: FsMetaStore, ext: Vec<(u32, Vec<u8>)>) 
         xi += 1u64
     }
 
+    // 7. Optional deferred item drops (only present when FS_SAVE_FLAG_PENDING_DROPS is set).
+    if !w.pending_drops.is_empty() {
+        let dlen: u64 = if w.pending_drops.len() > FS_SAVE_MAX_NODES.to_u64() { FS_SAVE_MAX_NODES.to_u64() } else { w.pending_drops.len() }
+        b.push_u32_le(dlen.to_u32())
+        let di: u64 = 0u64
+        while di < dlen {
+            let pd: PendingDrop = w.pending_drops[di]
+            w_coord(mut b, pd.pos)
+            b.push_u64_le(pd.stack.item_hash)
+            b.push_u32_le(pd.stack.meta_id)
+            b.push_u16_le(pd.stack.max_stack)
+            w_i64(mut b, pd.stack.count)
+            di += 1u64
+        }
+    }
+
     let crc: u32 = fs_crc32(b.view_of())
     b.push_u32_le(crc)
     std.bytes.Bytes.into_vec(move b)
@@ -1089,8 +1141,8 @@ pub fn decode_world_save(raw: [u8]) -> Option<(FsWorld, FsMetaStore, Vec<(u32, V
     let r: CdcReader = CdcReader { pos: 0u64, ok: true }
     let magic: u32 = r_u32(mut r, body)
     let ver: u16 = r_u16(mut r, body)
-    let reserved: u16 = r_u16(mut r, body)
-    if magic != FS_SAVE_MAGIC || ver != FS_SAVE_VERSION || reserved != 0u16 { return .None }
+    let flags: u16 = r_u16(mut r, body)
+    if magic != FS_SAVE_MAGIC || ver != FS_SAVE_VERSION || (flags != 0u16 && flags != FS_SAVE_FLAG_PENDING_DROPS) { return .None }
 
     let w: FsWorld = FsWorld.new()
     let ms: FsMetaStore = FsMetaStore.new()
@@ -1234,6 +1286,25 @@ pub fn decode_world_save(raw: [u8]) -> Option<(FsWorld, FsMetaStore, Vec<(u32, V
             ext.push((mid, move pb))
         }
         xi += 1u32
+    }
+
+    // 7. Optional deferred item drops.
+    if (flags & FS_SAVE_FLAG_PENDING_DROPS) != 0u16 {
+        let dcnt: u32 = r_u32(mut r, body)
+        if !r.ok || dcnt > FS_SAVE_MAX_NODES { return .None }
+        let di: u32 = 0u32
+        while di < dcnt {
+            let dp: BlockCoord = r_coord(mut r, body)
+            let ih: u64 = r_u64(mut r, body)
+            let mid: u32 = r_u32(mut r, body)
+            let mstk: u16 = r_u16(mut r, body)
+            let cnt: i64 = r_i64(mut r, body)
+            if !r.ok || ih == 0u64 || mid == marrow.META_ID_INVALID || cnt <= 0i64 || cnt > FS_I32_MAX {
+                return .None
+            }
+            w.pending_drops.push(PendingDrop { pos: dp, stack: FsStack.new(ih, mid, mstk, cnt) })
+            di += 1u32
+        }
     }
 
     if !r.ok || r.pos != body.len() { return .None }
