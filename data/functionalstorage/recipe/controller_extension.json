@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:controller_extension",
+  "category": "misc",
+  "pattern": [
+    "IBI",
+    "CDC",
+    "IBI"
+  ],
+  "key": {
+    "B": "minecraft:quartz_block",
+    "C": "#functionalstorage:drawer",
+    "D": "minecraft:repeater",
+    "I": "#c:stones"
+  },
+  "result": {
+    "id": "functionalstorage:controller_extension"
+  }
+}

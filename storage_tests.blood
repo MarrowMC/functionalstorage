@@ -1,0 +1,519 @@
+namespace functionalstorage
+
+// Unit, property, @budget(max_heap_allocs: 0), and 1,000+ step randomized
+// conservation fuzz tests for Functional Storage.
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn rng_next(mut s: u64) -> u64 {
+    let x: u64 = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+priv fn make_iron_reg() -> CompTierRegistry {
+    let r: CompTierRegistry = CompTierRegistry.new()
+    let nug: u64 = content.id_hash_full("minecraft:iron_nugget")
+    let ing: u64 = content.id_hash_full("minecraft:iron_ingot")
+    let blk: u64 = content.id_hash_full("minecraft:iron_block")
+    r.add_rule(ing, nug, 9u32)
+    r.add_rule(blk, ing, 9u32)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let dblk: u64 = content.id_hash_full("minecraft:diamond_block")
+    r.add_rule(dblk, dia, 9u32)
+    r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_budget_probe(ids: IdCatalog, cfg: FsConfig, upgs: [UpgradeSlot; 4]) -> bool {
+    let sp: BlockSpec = block_spec(0u32)
+    let b: FaceBasis = face_basis(content.FACE_UP, content.FACE_NORTH)
+    let q: [f32; 4] = face_quat(content.FACE_UP, content.FACE_NORTH)
+    let _rv: [f32; 3] = quat_rotate(q, [0.0f32, 0.0f32, 1.0f32])
+    let _wp: [f64; 3] = local_to_world(BlockCoord.new(0i32, 1i32, 2i32, 3i32), b, 0.5f64, 0.5f64, 0.03f64)
+    let sl: i32 = face_slot_from_hit(sp.kind, 4u8, content.FACE_NORTH, content.FACE_DOWN, content.FACE_NORTH, 0.75f32, 0.75f32, 0.0f32)
+    let mult: f64 = calc_size_factor(cfg, .Item, 32i64, upgs, 4u8, -1i32, .None)
+    let _h: u64 = ids.block_hash(BLK_CONTROLLER)
+    let _rgb: u32 = hsv_hue_to_rgb(120u32)
+    sl == 0i32 && mult == 256.0f64
+}
+
+test "defs: 52 blocks, 17 standalone items, unique hashes, valid MCNT" {
+    let ids: IdCatalog = IdCatalog.new()
+    assert ids.block_map.len() == 52u64
+    assert ids.item_map.len() == 17u64
+    let seen: Set<u64> = Set.new<u64>()
+    let i: u32 = 0u32
+    let framed_cnt: u32 = 0u32
+    while i < FS_BLOCK_COUNT {
+        let h: u64 = ids.block_hash(i)
+        assert h != 0u64
+        assert seen.insert(h)
+        assert ids.find_block(h) == .Some(i)
+        if block_spec(i).framed { framed_cnt += 1u32 }
+        i += 1u32
+    }
+    assert framed_cnt == 10u32
+    let j: u32 = 0u32
+    while j < FS_ITEM_COUNT {
+        let h: u64 = ids.item_hash(j)
+        assert h != 0u64
+        assert seen.insert(h)
+        assert ids.find_item(h) == .Some(j)
+        j += 1u32
+    }
+    let mcnt: Vec<u8> = build_content_defs()
+    assert mcnt.len() > 1024u64
+}
+
+test "budget: hot-path math, orientation, and hit detection allocate 0 bytes" {
+    let ids: IdCatalog = IdCatalog.new()
+    let cfg: FsConfig = FsConfig.defaults()
+    let upgs: [UpgradeSlot; 4] = [UpgradeSlot.of(.Copper), UpgradeSlot.empty(), UpgradeSlot.empty(), UpgradeSlot.empty()]
+    assert hot_path_budget_probe(ids, cfg, upgs)
+}
+
+test "number formatting matches upstream NumberUtils" {
+    assert std.bytes.eq(format_number(0i64), "0")
+    assert std.bytes.eq(format_number(2048i64), "2,048")
+    assert std.bytes.eq(format_number(1234567i64), "1,234,567")
+    assert std.bytes.eq(format_big_number(999i64), "999")
+    assert std.bytes.eq(format_big_number(1000i64), "1K")
+    assert std.bytes.eq(format_big_number(1500i64), "1.5K")
+    assert std.bytes.eq(format_big_number(150_600i64), "151K")
+    assert std.bytes.eq(format_big_number(2_500_000i64), "2.5M")
+    assert std.bytes.eq(format_big_number(FS_I32_MAX), "2.1B")
+    assert std.bytes.eq(format_fluid_big_number(0i64), "0 mB")
+    assert std.bytes.eq(format_fluid_big_number(250i64), "250 mB")
+    assert std.bytes.eq(format_fluid_big_number(1000i64), "1 B")
+    assert std.bytes.eq(format_fluid_big_number(32_000i64), "32 B")
+    assert std.bytes.eq(format_fluid_big_number(1_500_000i64), "1.5K B")
+    assert std.bytes.eq(format_fluid_big_number(2_000_000_000i64), "2M B")
+}
+
+test "shapes: all 12 orientations have exact orthonormal basis, matching quat, and sub-quadrant hits" {
+    let orients: [(u8, u8); 12] = [
+        (2u8, 0u8), (3u8, 0u8), (4u8, 0u8), (5u8, 0u8),
+        (1u8, 2u8), (1u8, 3u8), (1u8, 4u8), (1u8, 5u8),
+        (0u8, 2u8), (0u8, 3u8), (0u8, 4u8), (0u8, 5u8),
+    ]
+    let zero: BlockCoord = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let (f, sf): (u8, u8) = orients[i]
+        let b: FaceBasis = face_basis(f, sf)
+        let q: [f32; 4] = face_quat(f, sf)
+        let rx: [f32; 3] = quat_rotate(q, [1.0f32, 0.0f32, 0.0f32])
+        let ry: [f32; 3] = quat_rotate(q, [0.0f32, 1.0f32, 0.0f32])
+        let rz: [f32; 3] = quat_rotate(q, [0.0f32, 0.0f32, 1.0f32])
+        let k: u64 = 0u64
+        while k < 3u64 {
+            assert std.f64.abs(rx[k].to_f64() - b.right[k]) < 0.001f64
+            assert std.f64.abs(ry[k].to_f64() - b.up[k]) < 0.001f64
+            assert std.f64.abs(rz[k].to_f64() - b.normal[k]) < 0.001f64
+            k += 1u64
+        }
+        // Check 2x2 quadrants round-trip through local_to_world -> face_slot_from_hit!
+        let pts: [(f64, f64, i32); 4] = [(0.25f64, 0.75f64, 0i32), (0.75f64, 0.75f64, 1i32), (0.25f64, 0.25f64, 2i32), (0.75f64, 0.25f64, 3i32)]
+        let p: u64 = 0u64
+        while p < 4u64 {
+            let (u, v, want): (f64, f64, i32) = pts[p]
+            let wp: [f64; 3] = local_to_world(zero, b, u, v, 0.0f64)
+            let got: i32 = face_slot_from_hit(.StandardDrawer, 4u8, f, sf, f, wp[0u64].to_f32(), wp[1u64].to_f32(), wp[2u64].to_f32())
+            assert got == want
+            p += 1u64
+        }
+        // Check divider & outer rim return -1.
+        let mid: [f64; 3] = local_to_world(zero, b, 0.5f64, 0.5f64, 0.0f64)
+        assert face_slot_from_hit(.StandardDrawer, 4u8, f, sf, f, mid[0u64].to_f32(), mid[1u64].to_f32(), mid[2u64].to_f32()) == -1i32
+        let rim: [f64; 3] = local_to_world(zero, b, 0.02f64, 0.5f64, 0.0f64)
+        assert face_slot_from_hit(.StandardDrawer, 1u8, f, sf, f, rim[0u64].to_f32(), rim[1u64].to_f32(), rim[2u64].to_f32()) == -1i32
+        // Check compacting 3-slot (0=BR, 1=BL, 2=top) and simple compacting (0=bot, 1=top).
+        let br: [f64; 3] = local_to_world(zero, b, 0.75f64, 0.25f64, 0.0f64)
+        let bl: [f64; 3] = local_to_world(zero, b, 0.25f64, 0.25f64, 0.0f64)
+        let tp: [f64; 3] = local_to_world(zero, b, 0.5f64, 0.75f64, 0.0f64)
+        assert face_slot_from_hit(.CompactingDrawer, 3u8, f, sf, f, br[0u64].to_f32(), br[1u64].to_f32(), br[2u64].to_f32()) == 0i32
+        assert face_slot_from_hit(.CompactingDrawer, 3u8, f, sf, f, bl[0u64].to_f32(), bl[1u64].to_f32(), bl[2u64].to_f32()) == 1i32
+        assert face_slot_from_hit(.CompactingDrawer, 3u8, f, sf, f, tp[0u64].to_f32(), tp[1u64].to_f32(), tp[2u64].to_f32()) == 2i32
+        assert face_slot_from_hit(.SimpleCompactingDrawer, 2u8, f, sf, f, bl[0u64].to_f32(), bl[1u64].to_f32(), bl[2u64].to_f32()) == 0i32
+        assert face_slot_from_hit(.SimpleCompactingDrawer, 2u8, f, sf, f, tp[0u64].to_f32(), tp[1u64].to_f32(), tp[2u64].to_f32()) == 1i32
+        i += 1u64
+    }
+}
+
+test "storage upgrades: multipliers, iron downgrade, removal guard, in-place swap, creative+void 1.6.6" {
+    let ids: IdCatalog = IdCatalog.new()
+    let cfg: FsConfig = FsConfig.defaults()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let tp: TagPolicy = TagPolicy.new()
+    let reg: CompTierRegistry = make_iron_reg()
+    let w: FsWorld = FsWorld.new()
+    let p: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let ni: u64 = w.put_node(DrawerNode.new(p, 0u32, content.FACE_NORTH, content.FACE_DOWN)) // oak_1 (32*64=2048)
+    let cob: u64 = content.id_hash_full("minecraft:cobblestone")
+    let dirt: u64 = content.id_hash_full("minecraft:dirt")
+
+    assert w.nodes[ni].std_slot_limit(0u64, 64u16, cfg) == 2048i64
+    // Iron downgrade sets base to 1 stack (64 items, or 16 for ender pearls).
+    w.nodes[ni].storage_upgrades[0u64] = UpgradeSlot.of(.IronDowngrade)
+    assert w.nodes[ni].std_slot_limit(0u64, 64u16, cfg) == 64i64
+    assert w.nodes[ni].std_slot_limit(0u64, 16u16, cfg) == 16i64
+    // Iron downgrade + Copper = 1 * 8 = 8 stacks (512 items).
+    w.nodes[ni].storage_upgrades[1u64] = UpgradeSlot.of(.Copper)
+    assert w.nodes[ni].std_slot_limit(0u64, 64u16, cfg) == 512i64
+    assert w.insert_item_slot(ni, 0u64, cob, 0u32, 64u16, 400i64, false, false, false, cfg, tp, reg, ic) == 400i64
+    // Cannot remove Copper while 400 > 64!
+    assert !w.nodes[ni].can_replace_storage_upgrade(1u64, .None, cfg, ids, tp)
+    // CAN swap Copper -> Gold in-place (400 <= 1024)!
+    assert w.nodes[ni].can_replace_storage_upgrade(1u64, .Gold, cfg, ids, tp)
+    // CAN remove IronDowngrade (400 <= 32*8*64)!
+    assert w.nodes[ni].can_replace_storage_upgrade(0u64, .None, cfg, ids, tp)
+    w.nodes[ni].storage_upgrades[0u64] = UpgradeSlot.empty()
+    // Cannot install IronDowngrade when 400 > 64? Wait: with Copper still in slot 1, 1*8*64=512 >= 400; remove Copper first:
+    w.nodes[ni].storage_upgrades[1u64] = UpgradeSlot.empty()
+    assert !w.nodes[ni].can_replace_storage_upgrade(0u64, .IronDowngrade, cfg, ids, tp)
+
+    // Creative Vending + Void upgrade together (1.6.6 crash regression + zero-dupe removal!).
+    w.nodes[ni].storage_upgrades[0u64] = UpgradeSlot.of(.CreativeVending)
+    w.nodes[ni].utility_upgrades[0u64] = UpgradeSlot.of(.Void)
+    assert !w.nodes[ni].can_insert_utility_upgrade(1u64, .Void) // max 1 void upgrade
+    assert w.item_slot_count(ni) == 2u64
+    // Insert into virtual void slot 1: matching accepted, non-matching rejected, zero crash!
+    assert w.insert_item_slot(ni, 1u64, cob, 0u32, 64u16, 999i64, false, false, false, cfg, tp, reg, ic) == 999i64
+    assert w.insert_item_slot(ni, 1u64, dirt, 0u32, 64u16, 999i64, false, false, false, cfg, tp, reg, ic) == 0i64
+    // Extract from creative does not reduce real amount (400).
+    let ex: FsStack = w.extract_item_slot(ni, 0u64, cob, 0u32, 64i64, false, ic, ids)
+    assert ex.count == 64i64
+    assert w.nodes[ni].slots[0u64].amount == 400i64
+    // Removing CreativeVending leaves real 400, NOT 2.1B!
+    assert w.nodes[ni].can_replace_storage_upgrade(0u64, .None, cfg, ids, tp)
+    w.nodes[ni].storage_upgrades[0u64] = UpgradeSlot.empty()
+    let (_ih, _im, _ms, amt, _cap): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, 0u64, cfg, ic, ids)
+    assert amt == 400i64
+
+    // Creative vending denylist blocks inserting creative upgrade & denylisted items.
+    let _ = tp.vending_deny.insert(cob)
+    assert !w.nodes[ni].can_replace_storage_upgrade(0u64, .CreativeVending, cfg, ids, tp)
+    let _ = tp.drawer_deny.insert(dirt)
+    let ni2: u64 = w.put_node(DrawerNode.new(BlockCoord.new(0i32, 1i32, 64i32, 0i32), 0u32, content.FACE_NORTH, content.FACE_DOWN))
+    assert w.insert_item_slot(ni2, 0u64, dirt, 0u32, 64u16, 10i64, false, false, false, cfg, tp, reg, ic) == 0i64
+}
+
+test "compacting & simple compacting: custom rules, 3-tier iron, 2000-step conservation fuzz" {
+    let ids: IdCatalog = IdCatalog.new()
+    let cfg: FsConfig = FsConfig.defaults()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let tp: TagPolicy = TagPolicy.new()
+    let reg: CompTierRegistry = make_iron_reg()
+    let w: FsWorld = FsWorld.new()
+    let nug: u64 = content.id_hash_full("minecraft:iron_nugget")
+    let ing: u64 = content.id_hash_full("minecraft:iron_ingot")
+    let blk: u64 = content.id_hash_full("minecraft:iron_block")
+
+    // Custom compacting: ice -> packed_ice -> blue_ice (9:1 each).
+    let ice: u64 = content.id_hash_full("minecraft:ice")
+    let pice: u64 = content.id_hash_full("minecraft:packed_ice")
+    let bice: u64 = content.id_hash_full("minecraft:blue_ice")
+    let (ires, icnt): ([CompResult; 3], u8) = reg.setup(pice, 0u32, 3u8, -1i32, ic)
+    assert icnt == 3u8 && ires[0u64].item_hash == ice && ires[1u64].item_hash == pice && ires[2u64].item_hash == bice
+    assert ires[0u64].needed == 1i64 && ires[1u64].needed == 9i64 && ires[2u64].needed == 81i64
+
+    // Simple compacting: glowstone_dust (4) <-> glowstone (1).
+    let gd: u64 = content.id_hash_full("minecraft:glowstone_dust")
+    let gs: u64 = content.id_hash_full("minecraft:glowstone")
+    let sni: u64 = w.put_node(DrawerNode.new(BlockCoord.new(0i32, 2i32, 64i32, 0i32), BLK_SIMPLE_COMPACTING, content.FACE_NORTH, content.FACE_DOWN))
+    assert w.insert_item_any(sni, gs, 0u32, 64u16, 3i64, false, true, cfg, tp, reg, ic) == 3i64
+    assert w.nodes[sni].comp_amount == 12i64
+    assert w.extract_item_slot(sni, 0u64, gd, 0u32, 5i64, false, ic, ids).count == 5i64
+    assert w.nodes[sni].comp_amount == 7i64
+    assert w.extract_item_slot(sni, 1u64, gs, 0u32, 10i64, false, ic, ids).count == 1i64
+    assert w.nodes[sni].comp_amount == 3i64
+
+    // 2,000-step randomized conservation fuzz on 3-tier compacting drawer!
+    let cni: u64 = w.put_node(DrawerNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), BLK_COMPACTING, content.FACE_NORTH, content.FACE_DOWN))
+    w.nodes[cni].comp_recalculate(ing, 0u32, -1i32, reg, ic)
+    w.nodes[cni].locked = true
+    let items: [u64; 3] = [nug, ing, blk]
+    let rates: [i64; 3] = [1i64, 9i64, 81i64]
+    let expected_nuggets: i64 = 0i64
+    let seed: u64 = 0xCAFE_BABE_1234_5679u64
+    let step: u32 = 0u32
+    while step < 2000u32 {
+        let r: u64 = rng_next(mut seed)
+        let tier: u64 = r % 3u64
+        let qty: i64 = ((r >> 4u64) % 128u64).to_i64() + 1i64
+        let sim: bool = ((r >> 12u64) % 5u64) == 0u64
+        if ((r >> 2u64) & 1u64) == 0u64 {
+            let acc: i64 = w.insert_item_slot(cni, tier, items[tier], 0u32, 64u16, qty, sim, false, false, cfg, tp, reg, ic)
+            if !sim { expected_nuggets += acc * rates[tier] }
+        } else {
+            let got: FsStack = w.extract_item_slot(cni, tier, items[tier], 0u32, qty, sim, ic, ids)
+            if !sim { expected_nuggets -= got.count * rates[tier] }
+        }
+        assert w.nodes[cni].comp_amount == expected_nuggets
+        assert expected_nuggets >= 0i64 && expected_nuggets <= w.nodes[cni].comp_total_cap(cfg)
+        step += 1u32
+    }
+    // Also verify MaxStorage upgrade never overflows or loses items.
+    w.nodes[cni].storage_upgrades[0u64] = UpgradeSlot.of(.MaxStorage)
+    let before: i64 = w.nodes[cni].comp_amount
+    let acc_b: i64 = w.insert_item_slot(cni, 2u64, blk, 0u32, 64u16, 100_000_000i64, false, false, false, cfg, tp, reg, ic)
+    assert w.nodes[cni].comp_amount == before + acc_b * 81i64
+}
+
+test "fluid drawer: exact mB conservation fuzz, lock filter, void, creative, comparator, redstone" {
+    let ids: IdCatalog = IdCatalog.new()
+    let cfg: FsConfig = FsConfig.defaults()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let tp: TagPolicy = TagPolicy.new()
+    let w: FsWorld = FsWorld.new()
+    let ni: u64 = w.put_node(DrawerNode.new(BlockCoord.new(0i32, 0i32, 64i32, 0i32), BLK_FLUID_2, content.FACE_NORTH, content.FACE_DOWN))
+    assert w.nodes[ni].fluid_tank_capacity(cfg) == 16_000i64
+    // Copper on fluid drawer = 8 / 2 = 4x -> 64,000 mB.
+    w.nodes[ni].storage_upgrades[0u64] = UpgradeSlot.of(.Copper)
+    assert w.nodes[ni].fluid_tank_capacity(cfg) == 64_000i64
+    w.nodes[ni].utility_upgrades[0u64] = UpgradeSlot { kind: .Redstone, direction: 2u8, target_slot: 0u8 }
+
+    let exp0: i64 = 0i64
+    let exp1: i64 = 0i64
+    let seed: u64 = 0x1357_9BDF_2468_ACE1u64
+    let step: u32 = 0u32
+    while step < 1500u32 {
+        let r: u64 = rng_next(mut seed)
+        let tk: u64 = r & 1u64
+        let fh: u64 = if tk == 0u64 { ids.fluid_water } else { ids.fluid_lava }
+        let amt: i64 = ((r >> 3u64) % 4000u64).to_i64() + 1i64
+        if ((r >> 1u64) & 1u64) == 0u64 {
+            let got: i64 = w.insert_fluid_tank(ni, tk, fh, amt, false, cfg, tp)
+            if tk == 0u64 { exp0 += got } else { exp1 += got }
+        } else {
+            let (_f, got): (u64, i64) = w.extract_fluid_tank(ni, tk, fh, amt, false)
+            if tk == 0u64 { exp0 -= got } else { exp1 -= got }
+        }
+        assert w.nodes[ni].tanks[0u64].amount == exp0
+        assert w.nodes[ni].tanks[1u64].amount == exp1
+        step += 1u32
+    }
+    // Fill tank 0 completely -> redstone signal 15.
+    let _ = w.insert_fluid_tank(ni, 0u64, ids.fluid_water, 64_000i64, false, cfg, tp)
+    assert w.redstone_signal(ni, cfg, ic, ids) == 15u8
+    // Lock, drain tank 0, verify lava is rejected and water is accepted.
+    w.set_node_locked(ni, true)
+    let _ = w.extract_fluid_tank(ni, 0u64, ids.fluid_water, 64_000i64, false)
+    assert w.insert_fluid_tank(ni, 0u64, ids.fluid_lava, 1000i64, false, cfg, tp) == 0i64
+    assert w.insert_fluid_tank(ni, 0u64, ids.fluid_water, 250i64, false, cfg, tp) == 250i64
+    assert w.comparator_signal(ni, cfg) >= 1u8
+}
+
+test "ender drawer & controller: cross-dim sharing, zero double-count, priority, range scaling, extension" {
+    let ids: IdCatalog = IdCatalog.new()
+    let cfg: FsConfig = FsConfig.defaults()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let tp: TagPolicy = TagPolicy.new()
+    let reg: CompTierRegistry = make_iron_reg()
+    let w: FsWorld = FsWorld.new()
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+
+    let cp: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let ci: u64 = w.put_node(DrawerNode.new(cp, BLK_CONTROLLER, content.FACE_NORTH, content.FACE_DOWN))
+    let ep: BlockCoord = BlockCoord.new(0i32, 2i32, 64i32, 0i32)
+    let _ = w.put_node(DrawerNode.new(ep, BLK_EXTENSION, content.FACE_NORTH, content.FACE_DOWN))
+
+    // Two Ender drawers in overworld + one in Nether sharing the same frequency!
+    let e1p: BlockCoord = BlockCoord.new(0i32, 1i32, 64i32, 0i32)
+    let e2p: BlockCoord = BlockCoord.new(0i32, 3i32, 64i32, 0i32)
+    let e3p: BlockCoord = BlockCoord.new(-1i32, 100i32, 50i32, -200i32)
+    let freq: str = w.alloc_ender_freq(e1p, 1u64)
+    let e1: DrawerNode = DrawerNode.new(e1p, BLK_ENDER, content.FACE_NORTH, content.FACE_DOWN)
+    e1.ender_freq = freq.clone()
+    let e2: DrawerNode = DrawerNode.new(e2p, BLK_ENDER, content.FACE_NORTH, content.FACE_DOWN)
+    e2.ender_freq = freq.clone()
+    let e3: DrawerNode = DrawerNode.new(e3p, BLK_ENDER, content.FACE_NORTH, content.FACE_DOWN)
+    e3.ender_freq = freq.clone()
+    let e1i: u64 = w.put_node(move e1)
+    let _ = w.put_node(move e2)
+    let e3i: u64 = w.put_node(move e3)
+
+    assert w.insert_item_slot(e1i, 0u64, dia, 0u32, 64u16, 500i64, false, false, false, cfg, tp, reg, ic) == 500i64
+    assert w.extract_item_slot(e3i, 0u64, dia, 0u32, 120i64, false, ic, ids).count == 120i64
+    assert w.get_ender(freq).slot.amount == 380i64
+
+    // Link BOTH overworld ender drawers + extension to controller -> only 1 item slot exposed (no double count!).
+    assert w.controller_link(cp, .Add, [e1p, e2p, ep], cfg)
+    assert w.resolve_controller(ep) == .Some(cp)
+    let slots: Vec<CtrlSlotRef> = w.controller_item_slots(cp, cfg, false)
+    assert slots.len() == 1u64
+
+    // Out-of-range drawer at x=12 fails at base range 8, succeeds with Copper (8 * (8/4) = 16)!
+    let far_p: BlockCoord = BlockCoord.new(0i32, 12i32, 64i32, 0i32)
+    let far_i: u64 = w.put_node(DrawerNode.new(far_p, 0u32, content.FACE_NORTH, content.FACE_DOWN))
+    w.nodes[far_i].priority = 100i32
+    assert !w.controller_link(cp, .Add, [far_p], cfg)
+    w.nodes[ci].storage_upgrades[0u64] = UpgradeSlot.of(.Copper)
+    assert w.nodes[ci].storage_multiplier(cfg) == 16.0f64
+    assert w.controller_link(cp, .Add, [far_p], cfg)
+    // Priority 100 sorts FIRST despite being farther away!
+    assert w.nodes[ci].connected[0u64] == far_p
+    // Removing Copper upgrade prunes far_p on rebuild and clears its controller_pos!
+    w.nodes[ci].storage_upgrades[0u64] = UpgradeSlot.empty()
+    w.controller_rebuild(cp, cfg)
+    assert !w.nodes[far_i].has_controller
+    // Toggle locking on extension propagates to controller and linked drawers (including Nether Ender drawer!).
+    let _ = w.toggle_locking(ep)
+    assert w.get_ender(freq).locked
+}
+
+test "armory cabinet: 4096 slots, MCP1 preservation, vault break/replace zero-dupe, FSW1 save/load & corrupt reject" {
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let tp: TagPolicy = TagPolicy.new()
+    let w: FsWorld = FsWorld.new()
+    let ms: FsMetaStore = FsMetaStore.new()
+    let sword: u64 = content.id_hash_full("minecraft:diamond_sword")
+    let cob: u64 = content.id_hash_full("minecraft:cobblestone")
+    assert armory_is_certified(ids, ic, tp, sword, 1u16, 1561u32, 0u32, false, false, false, false)
+    assert !armory_is_certified(ids, ic, tp, cob, 64u16, 0u32, 0u32, false, false, false, false)
+    assert !armory_is_certified(ids, ic, tp, ids.block_hash(0u32), 1u16, 0u32, 0u32, false, false, false, false)
+    assert !armory_is_certified(ids, ic, tp, sword, 1u16, 1561u32, 0u32, true, false, false, false)
+
+    let ap: BlockCoord = BlockCoord.new(-1i32, -10i32, 64i32, 20i32)
+    let ai: u64 = w.put_armory(ArmoryNode.new(ap, content.FACE_SOUTH))
+    let i: u16 = 0u16
+    while i < 4096u16 {
+        assert w.armories[ai].set(i, sword, (i.to_u32() + 1u32), 4096u32)
+        i += 1u16
+    }
+    assert w.armories[ai].first_free_slot(4096u32).is_none()
+    assert w.armories[ai].get(4095u16).meta_id == 4096u32
+
+    // Break -> vault -> save/load -> Survival take once (second take returns empty = zero dupe!).
+    let .Some(rem) = w.remove_armory(ap) else { assert false; return }
+    let vid: u64 = w.store_armory_vault(move rem.entries)
+    let vmid: u32 = ms.intern_armory_vault(vid, 4096u32)
+    assert ms.get_armory_vault(vmid) == .Some((vid, 4096u32))
+
+    // Also add a framed drawer & linking tool to test FSW1 round-trip with negative coords.
+    let dp: BlockCoord = BlockCoord.new(-1i32, -5i32, -20i32, 99i32)
+    let dn: DrawerNode = DrawerNode.new(dp, 11u32, content.FACE_UP, content.FACE_WEST)
+    dn.frame = FrameData { side_hash: cob, front_hash: sword, divider_hash: cob }
+    dn.priority = 42i32
+    let _ = w.put_node(move dn)
+
+    let blob: Vec<u8> = encode_world_save(w, ms, Vec.new<(u32, Vec<u8>)>())
+    let .Some((w2, ms2, _ext)) = decode_world_save(blob.view_of()) else { assert false; return }
+    let nw: FsWorld = move w2
+    assert ms2.get_armory_vault(vmid) == .Some((vid, 4096u32))
+    let .Some(dni) = nw.find_node(dp) else { assert false; return }
+    assert nw.nodes[dni].priority == 42i32
+    assert nw.nodes[dni].facing == content.FACE_UP && nw.nodes[dni].subfacing == content.FACE_WEST
+    assert nw.nodes[dni].frame.side_hash == cob
+
+    // Creative clone keeps vault; Survival take consumes it!
+    let cloned: Vec<ArmoryEntry> = nw.take_armory_vault(vid, true)
+    assert cloned.len() == 4096u64
+    let taken: Vec<ArmoryEntry> = nw.take_armory_vault(vid, false)
+    assert taken.len() == 4096u64 && taken[4095u64].meta_id == 4096u32
+    let dupe: Vec<ArmoryEntry> = nw.take_armory_vault(vid, false)
+    assert dupe.is_empty()
+
+    // Corrupt a single bit -> CRC-32 rejects!
+    let bad: Vec<u8> = blob
+    bad[10u64] = bad[10u64] ^ 1u8
+    assert decode_world_save(bad.view_of()).is_none()
+    // Truncated -> rejects!
+    assert decode_world_save(bad[0u64..16u64]).is_none()
+}
+
+test "network codecs & GUI click conservation (1000-step fuzz + upgrade RMB cycle + spoof reject)" {
+    // Spoofed/malformed C2S packets must fail closed.
+    assert decode_c2s([]).is_none()
+    assert decode_c2s([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]).is_none() // session_id=0
+    assert decode_c2s([1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 36u8, 0u8, 0u8, 0u8]).is_none() // inv slot 36
+    assert decode_c2s([1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 4u8, 0u8, 0u8, 0u8]).is_none() // storage upg 4
+    assert decode_c2s([1u8, 1u8, 0u8, 0u8, 0u8, 2u8, 3u8, 0u8, 0u8, 0u8]).is_none() // utility upg 3
+    let spkt: Vec<u8> = encode_c2s(.SetPriority { pos: BlockCoord.new(-1i32, -42i32, 64i32, -99i32), priority: 12345i32 })
+    match decode_c2s(spkt.view_of()) {
+        .Some(.SetPriority { pos, priority }) => {
+            assert pos == BlockCoord.new(-1i32, -42i32, 64i32, -99i32) && priority == 12345i32
+        }
+        _ => { assert false }
+    }
+
+    // 1,000-step GUI click conservation fuzz on Drawer upgrade slots + player inventory!
+    let ids: IdCatalog = IdCatalog.new()
+    let cfg: FsConfig = FsConfig.defaults()
+    let tp: TagPolicy = TagPolicy.new()
+    let w: FsWorld = FsWorld.new()
+    let meta: FsMetaStore = FsMetaStore.new()
+    let pos: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let ni: u64 = w.put_node(DrawerNode.new(pos, 0u32, content.FACE_NORTH, content.FACE_DOWN))
+    let inv: [FsStack; 36] = [FsStack.empty(); 36]
+    inv[0u64] = FsStack.new(ids.item_hash(ITM_COPPER_UPGRADE), 0u32, 64u16, 3i64)
+    inv[1u64] = FsStack.new(ids.item_hash(ITM_GOLD_UPGRADE), 0u32, 64u16, 2i64)
+    inv[2u64] = FsStack.new(ids.item_hash(ITM_PULLER_UPGRADE), 0u32, 64u16, 1i64)
+    inv[3u64] = FsStack.new(ids.item_hash(ITM_VOID_UPGRADE), 0u32, 64u16, 2i64)
+    inv[4u64] = FsStack.new(ids.item_hash(ITM_REDSTONE_UPGRADE), 0u32, 64u16, 1i64)
+    let total_init: i64 = 9i64
+    let dropped: i64 = 0i64
+    let sess: ScreenSession = ScreenSession.closed()
+    sess.kind = .Drawer
+    sess.session_id = 7u32
+    sess.player_id = 1u32
+    sess.pos = pos
+
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let step: u32 = 0u32
+    while step < 1000u32 {
+        let r: u64 = rng_next(mut seed)
+        let zone: u8 = (r % 3u64).to_u8()
+        let slot: u16 = if zone == 0u8 { ((r >> 2u64) % 8u64).to_u16() } else if zone == 1u8 { ((r >> 2u64) % 4u64).to_u16() } else { ((r >> 2u64) % 3u64).to_u16() }
+        let act: u8 = ((r >> 6u64) % 5u64).to_u8()
+        let arg: u8 = if act == CLICK_HOTBAR { ((r >> 10u64) % 5u64).to_u8() } else { ((r >> 10u64) % 2u64).to_u8() }
+        let co: ClickOutcome = apply_screen_click(mut sess, mut w, mut inv, mut meta, zone, slot, act, arg, cfg, ids, tp, false)
+        let di: u64 = 0u64
+        while di < co.drops.len() { dropped += co.drops[di].count; di += 1u64 }
+        let sum: i64 = dropped + sess.carried.count
+        let k: u64 = 0u64
+        while k < 36u64 { sum += inv[k].count; k += 1u64 }
+        let su: u64 = 0u64
+        while su < 4u64 { if !w.nodes[ni].storage_upgrades[su].is_empty() { sum += 1i64 }; su += 1u64 }
+        let uu: u64 = 0u64
+        let void_cnt: u32 = 0u32
+        while uu < 3u64 {
+            if !w.nodes[ni].utility_upgrades[uu].is_empty() { sum += 1i64 }
+            if w.nodes[ni].utility_upgrades[uu].kind == .Void { void_cnt += 1u32 }
+            uu += 1u64
+        }
+        assert sum == total_init
+        assert void_cnt <= 1u32
+        step += 1u32
+    }
+}
+
+test "tool MCP1 codecs: linking_tool colors/glint, config_tool colors, custom_compacting JSON" {
+    let ms: FsMetaStore = FsMetaStore.new()
+    let ld: LinkingToolData = LinkingToolData.defaults()
+    ld.mode = .Multiple
+    ld.action = .Remove
+    ld.has_controller = true
+    ld.controller = BlockCoord.new(0i32, 10i32, 64i32, -5i32)
+    assert linking_tool_colors(ld) == [0x00FF00u32, 0xFA9128u32, 0xFF0000u32]
+    let m1: u32 = ms.intern_linking_tool(ld)
+    assert is_fs_meta_id(m1)
+    let got: LinkingToolData = ms.get_linking_tool(m1)
+    assert got.mode == .Multiple && got.action == .Remove && got.has_controller && got.controller.z == -5i32
+    ld.ender_freq = "11111111-2222-4333-8444-555555555555".clone()
+    assert linking_tool_colors(ld) == [0x2C9658u32, 0x2C9658u32, 0x2C9658u32]
+    let m2: u32 = ms.intern_linking_tool(ld)
+    assert std.bytes.eq(ms.get_linking_tool(m2).ender_freq, "11111111-2222-4333-8444-555555555555")
+
+    let cm: u32 = ms.intern_config_tool(.Indicator)
+    assert ms.get_config_tool(cm) == .Indicator
+
+    let js: str = "{\"type\":\"functionalstorage:custom_compacting\",\"higher_input\":{\"id\":\"minecraft:glowstone\"},\"lower_input\":{\"count\":4,\"id\":\"minecraft:glowstone_dust\"}}"
+    let .Some(cr) = parse_custom_compacting_json(std.bytes.of_str(js).view_of()) else { assert false; return }
+    assert cr.rate == 4u32 && cr.upper == content.id_hash_full("minecraft:glowstone")
+}

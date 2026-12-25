@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:simple_compacting_drawer",
+  "category": "misc",
+  "pattern": [
+    "SSS",
+    "SDP",
+    "SIS"
+  ],
+  "key": {
+    "D": "#functionalstorage:drawer",
+    "I": "#c:ingots/iron",
+    "P": "minecraft:piston",
+    "S": "#c:stones"
+  },
+  "result": {
+    "id": "functionalstorage:simple_compacting_drawer"
+  }
+}

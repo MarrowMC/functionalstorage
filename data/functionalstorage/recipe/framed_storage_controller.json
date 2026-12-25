@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:framed_storage_controller",
+  "category": "misc",
+  "pattern": [
+    "IBI",
+    "CDC",
+    "IBI"
+  ],
+  "key": {
+    "B": "minecraft:quartz_block",
+    "C": "#functionalstorage:drawer",
+    "D": "minecraft:comparator",
+    "I": "#c:nuggets/iron"
+  },
+  "result": {
+    "id": "functionalstorage:framed_storage_controller"
+  }
+}

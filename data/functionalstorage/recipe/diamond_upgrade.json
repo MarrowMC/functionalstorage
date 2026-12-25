@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "B": "#c:storage_blocks/diamond",
+    "C": "#c:chests/wooden",
+    "D": "functionalstorage:gold_upgrade",
+    "I": "#c:gems/diamond"
+  },
+  "pattern": [
+    "IBI",
+    "CDC",
+    "IBI"
+  ],
+  "result": {
+    "id": "functionalstorage:diamond_upgrade"
+  }
+}

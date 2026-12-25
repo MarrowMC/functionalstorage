@@ -1,0 +1,12 @@
+{
+  "model": {
+    "type": "marrow:retextured",
+    "model": "functionalstorage:block/framed_2",
+    "tint_slots": {
+      "side": 0,
+      "front_divider": 1,
+      "front": 2
+    },
+    "allow_translucent": true
+  }
+}

@@ -1,0 +1,302 @@
+namespace functionalstorage
+
+// Client-side `HOOK_ITEM_TOOLTIP` handler:
+// - `TOOLTIP_KIND_NAME`: colored `StorageUpgradeItem` names (Copper, Gold, Diamond,
+//   animated HSV rainbow Netherite, Iron Downgrade, Max Storage).
+// - `TOOLTIP_KIND_LINES`: `linking_tool` (with inline 5-item Ender frequency icon strip),
+//   `configuration_tool`, all 15 upgrades (live-config multipliers, generator rates,
+//   direction + relative direction when a drawer GUI is open, redstone slot),
+//   all 47 drawer items (inline `TooltipCmdBuilder` item icon + count strip, fluid
+//   lines, upgrades `Creative`/`Void`/`None`, framed materials + usage), `ender_drawer`
+//   frequency strip, `armory_cabinet` stored count, and framed controllers/extensions.
+
+priv const TT_GRAY: u32 = 0xAAAA_AAFFu32
+priv const TT_WHITE: u32 = 0xFFFF_FFFFu32
+priv const TT_YELLOW: u32 = 0xFFFF_55FFu32
+priv const TT_GOLD: u32 = 0xFFAA_00FFu32
+priv const TT_DARK_AQUA: u32 = 0x00AA_AAFFu32
+priv const TT_BLUE: u32 = 0x5555_FFFFu32
+priv const TT_PURPLE: u32 = 0xFF55_FFFFu32
+priv const TT_RED: u32 = 0xFF55_55FFu32
+
+priv fn tt_line(text: str, rgba: u32) needs { marrow.Ui } {
+    let _ = marrow.Ui.tooltip_add_line(text, rgba, 0u8)
+}
+
+priv fn tt_emit_freq_strip(ic: ItemCatalog, freq: str) needs { marrow.Ui } {
+    let icons: Vec<u64> = ender_frequency_icons(ic, freq)
+    if icons.is_empty() { return }
+    let w: u16 = (8u64 + 16u64 + (icons.len() - 1u64) * 18u64).to_u16()
+    let h: u16 = 18u16
+    let cb: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
+    let i: u64 = 0u64
+    while i < icons.len() {
+        let x: i32 = (4u64 + i * 18u64).to_i32()
+        let _ = marrow.tooltip_cmd_item_labeled(mut cb, x, 1i32, icons[i], 0u32, 1u32, false, "")
+        i += 1u64
+    }
+    let _ = marrow.Ui.tooltip_add_component(w, h, cb.buf.view_of())
+}
+
+priv fn tt_emit_item_strip(entries: Vec<(u64, u32, str)>) needs { marrow.Ui } {
+    if entries.is_empty() { return }
+    let spacing: u64 = 32u64
+    let w: u16 = (8u64 + 24u64 + (entries.len() - 1u64) * spacing).to_u16()
+    let h: u16 = 18u16
+    let cb: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let x: i32 = (4u64 + i * spacing).to_i32()
+        let _ = marrow.tooltip_cmd_item_labeled(mut cb, x, 1i32, entries[i].0, entries[i].1, 1u32, true, entries[i].2)
+        i += 1u64
+    }
+    let _ = marrow.Ui.tooltip_add_component(w, h, cb.buf.view_of())
+}
+
+priv fn tt_frame_info(fd: FrameData, ids: IdCatalog, ic: ItemCatalog) needs { marrow.Ui } {
+    if !fd.is_empty() {
+        if fd.side_hash != 0u64 {
+            let nm: str = ic.name_of(ids, fd.side_hash)
+            tt_line("Side: ${nm}", TT_GRAY)
+        }
+        if fd.front_hash != 0u64 {
+            let nm: str = ic.name_of(ids, fd.front_hash)
+            tt_line("Front: ${nm}", TT_GRAY)
+        }
+        if fd.divider_hash != 0u64 {
+            let nm: str = ic.name_of(ids, fd.divider_hash)
+            tt_line("Divider: ${nm}", TT_GRAY)
+        }
+    }
+    tt_line("Craft: [Side] [Front] [Framed] (+ [Divider] in slot 4)", TT_GRAY)
+}
+
+priv fn tt_storage_tier_rgb(k: UpgradeKind, tick: u64) -> Option<u32> {
+    match k {
+        .Copper => .Some(0xCC6D51u32),
+        .Gold => .Some(0xE9B115u32),
+        .Diamond => .Some(0x20C5B5u32),
+        .Netherite => .Some(hsv_hue_to_rgb((tick % 360u64).to_u32())),
+        .IronDowngrade => .Some(0x828282u32),
+        .MaxStorage => .Some(0xA736F7u32),
+        _ => .None,
+    }
+}
+
+priv fn tt_factor_line(obj: str, factor: f64) needs { marrow.Ui } {
+    if factor < 1.0f64 && factor > 0.0f64 {
+        let s: str = format_factor(1.0f64 / factor)
+        tt_line("Decreases ${obj} by ${s}", TT_GRAY)
+    } else {
+        let s: str = format_factor(factor)
+        tt_line("Multiplies ${obj} by ${s}", TT_GRAY)
+    }
+}
+
+/// Renders dynamic item name or tooltip lines for `ctx`.
+pub fn render_item_tooltip(
+    ctx: marrow.TooltipContext,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    mut meta: FsMetaStore,
+    cfg: FsConfig,
+    tp: TagPolicy,
+    open_drawer_orient: Option<(u8, u8, bool)>,
+    open_drawer_vending_conflict: str,
+    client_tick: u64,
+) needs { marrow.Ui, marrow.WorldRead } {
+    if ctx.item_hash == 0u64 { return }
+    if ctx.kind == marrow.TOOLTIP_KIND_NAME {
+        if ids.find_item(ctx.item_hash) is .Some(ii) {
+            let sp: ItemSpec = item_spec(ii)
+            if tt_storage_tier_rgb(sp.upgrade, client_tick) is .Some(rgb) {
+                let _ = marrow.Ui.tooltip_set_name(item_display_name(ii), rgb_to_rgba(rgb, 255u8), 0u8)
+            }
+        }
+        return
+    }
+    if ctx.meta_id != 0u32 {
+        meta.hydrate_from_host(ctx.meta_id)
+    }
+
+    // Warn when hovering a vending-denylisted item inside a creative drawer GUI.
+    if open_drawer_orient is .Some((_f, _sf, is_creative)) {
+        if is_creative && tp.vending_deny.contains(ctx.item_hash) {
+            tt_line("Incompatible with the Creative Vending Upgrade.", TT_RED)
+        }
+    }
+
+    if ids.find_item(ctx.item_hash) is .Some(ii) {
+        if ii == ITM_LINKING_TOOL {
+            let d: LinkingToolData = meta.get_linking_tool(ctx.meta_id)
+            if !d.ender_freq.is_empty() {
+                tt_line("Sneak + Right Click in the air to clear frequency.", TT_GRAY)
+                tt_line("Frequency:", TT_GRAY)
+                tt_emit_freq_strip(ic, d.ender_freq)
+            } else {
+                let m_lbl: str = if d.mode == .Single { "Single" } else { "Multiple" }
+                let m_rgb: u32 = if d.mode == .Single { 0x00FFFFu32 } else { 0x00FF00u32 }
+                let a_lbl: str = if d.action == .Add { "Add" } else { "Remove" }
+                let a_rgb: u32 = if d.action == .Add { 0x2883FAu32 } else { 0xFA9128u32 }
+                tt_line("Linking Mode: ${m_lbl}", rgb_to_rgba(m_rgb, 255u8))
+                tt_line("Linking Action: ${a_lbl}", rgb_to_rgba(a_rgb, 255u8))
+                if d.has_controller {
+                    tt_line("Controller: ${d.controller.x}, ${d.controller.y}, ${d.controller.z}", TT_DARK_AQUA)
+                } else {
+                    tt_line("Controller: ???", TT_DARK_AQUA)
+                }
+                if d.mode == .Single {
+                    tt_line("Links a drawer to a controller", TT_GRAY)
+                } else {
+                    tt_line("Links multiple drawers between 2 points", TT_GRAY)
+                }
+                tt_line("Sneak + RMB air: mode | RMB air: action", TT_GRAY)
+                tt_line("LMB Ender Drawer: copy frequency", TT_GRAY)
+            }
+            return
+        }
+        if ii == ITM_CONFIG_TOOL {
+            let act: ConfigAction = meta.get_config_tool(ctx.meta_id)
+            let lbl: str = config_action_label(act)
+            tt_line("Config Mode: ${lbl}", rgb_to_rgba(config_action_rgb(act), 255u8))
+            tt_line("Sneak + Right Click in air to change modes.", TT_GRAY)
+            tt_line("Right Click a drawer to toggle the option.", TT_GRAY)
+            return
+        }
+        let sp: ItemSpec = item_spec(ii)
+        let k: UpgradeKind = sp.upgrade
+        if sp.is_storage_upgrade {
+            tt_line("Type: Storage", TT_YELLOW)
+            if k == .IronDowngrade {
+                tt_line("Sets the base block item storage to 1", TT_GRAY)
+                tt_line("Sets the base block fluid storage to 1", TT_GRAY)
+            } else if upgrade_has_range_modifier(k) {
+                tt_factor_line("the block item storage", cfg.upgrade_item_factor(k))
+                tt_factor_line("the block fluid storage", cfg.upgrade_fluid_factor(k))
+                tt_factor_line("controller radius", cfg.upgrade_range_factor(k))
+            } else if k == .CreativeVending {
+                tt_line("Provides infinite extraction of stored items or fluids", TT_PURPLE)
+                if !open_drawer_vending_conflict.is_empty() {
+                    tt_line("Incompatible with ${open_drawer_vending_conflict}", TT_RED)
+                }
+            }
+            return
+        }
+        if sp.is_utility_upgrade {
+            tt_line("Type: Utility", TT_YELLOW)
+            let (dir, slot): (u8, u8) = meta.get_upgrade_meta(ctx.meta_id)
+            if upgrade_is_directional(k) {
+                let dn: str = face_title(dir)
+                tt_line("Direction: ${dn}", TT_YELLOW)
+                if open_drawer_orient is .Some((df, dsf, _cr)) {
+                    let rel: str = relative_direction_label(df, dsf, dir)
+                    tt_line("Relative direction: ${rel}", TT_WHITE)
+                }
+                tt_line("Right click in a GUI to change direction", TT_GRAY)
+                tt_line("Sneak + Right Click a block face to set direction", TT_GRAY)
+                if k == .Collector {
+                    tt_line("Every ${cfg.upgrade_tick} ticks: collects items (fluids every ${cfg.upgrade_tick * 3u32}t)", TT_GRAY)
+                }
+            } else if k == .Redstone {
+                tt_line("Slot: ${slot}", TT_YELLOW)
+                tt_line("Right click in a GUI to change slot", TT_GRAY)
+            } else if k == .Void {
+                tt_line("Voids excess items or fluids when full", TT_GRAY)
+            } else if k == .Dripping {
+                tt_line("Every 20 ticks:", TT_YELLOW)
+                tt_line(" Generates 20 mb of Lava", TT_GRAY)
+            } else if k == .WaterGenerator {
+                tt_line("Every 1 tick:", TT_YELLOW)
+                tt_line(" Generates 2000 mb of Water", TT_GRAY)
+            } else if k == .Obsidian {
+                tt_line("Every 300 ticks:", TT_YELLOW)
+                tt_line(" Generates 1 Obsidian", TT_GRAY)
+            }
+            return
+        }
+        return
+    }
+
+    let .Some(bi) = ids.find_block(ctx.item_hash) else { return }
+    let sp: BlockSpec = block_spec(bi)
+    if sp.kind == .ArmoryCabinet {
+        if meta.get_armory_vault(ctx.meta_id) is .Some((_vid, cnt)) {
+            tt_line("Stored: ${cnt} / ${cfg.armory_cabinet_size}", TT_GOLD)
+        }
+        return
+    }
+    let zero: BlockCoord = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+    if meta.get_drawer(ctx.meta_id, bi, zero, content.FACE_NORTH, content.FACE_DOWN) is .Some((d, _emb, has_tile)) {
+        if has_tile && sp.kind == .FluidDrawer {
+            tt_line("Contents:", TT_GRAY)
+            let cr: bool = d.is_creative()
+            let i: u64 = 0u64
+            while i < sp.slots.to_u64() {
+                let t: FluidTank = d.tanks[i]
+                if t.fluid_hash != 0u64 && (cr || t.amount > 0i64) {
+                    let amt_s: str = format_fluid_big_number(if cr { FS_I32_MAX } else { t.amount })
+                    let fnm: str = fluid_display_name(ids, t.fluid_hash)
+                    tt_line(" - ${amt_s} of ${fnm}", TT_GOLD)
+                }
+                i += 1u64
+            }
+        }
+        if has_tile && block_is_drawer(sp) {
+            tt_line("Upgrades:", TT_GRAY)
+            let any_u: bool = false
+            if d.is_creative() { tt_line("- Creative", TT_PURPLE); any_u = true }
+            if d.has_local_void() { tt_line("- Void", TT_BLUE); any_u = true }
+            if !any_u { tt_line("- None", TT_GRAY) }
+            if d.locked { tt_line("Locked", TT_YELLOW) }
+            if d.priority > 0i32 { tt_line("Priority: ${d.priority}", TT_GRAY) }
+        }
+        if sp.framed {
+            tt_frame_info(d.frame, ids, ic)
+        }
+        // Emit icon-strip header last so it sits directly above the embedded TooltipComponent.
+        if has_tile {
+            if sp.kind == .EnderDrawer && !d.ender_freq.is_empty() {
+                tt_line("Frequency:", TT_GRAY)
+                tt_emit_freq_strip(ic, d.ender_freq)
+            } else if sp.kind == .StandardDrawer {
+                let cr: bool = d.is_creative()
+                let entries: Vec<(u64, u32, str)> = Vec.new<(u64, u32, str)>()
+                let i: u64 = 0u64
+                while i < sp.slots.to_u64() {
+                    let bs: BigSlot = d.slots[i]
+                    if !bs.is_empty() {
+                        let lbl: str = format_big_number(if cr { FS_I32_MAX } else { bs.amount })
+                        entries.push((bs.item_hash, bs.meta_id, lbl))
+                    }
+                    i += 1u64
+                }
+                if !entries.is_empty() {
+                    tt_line("Contents:", TT_GRAY)
+                    tt_emit_item_strip(entries)
+                }
+            } else if sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer {
+                let cr: bool = d.is_creative()
+                let entries: Vec<(u64, u32, str)> = Vec.new<(u64, u32, str)>()
+                let i: u64 = 0u64
+                while i < sp.slots.to_u64() {
+                    let r: CompResult = d.comp_results[i]
+                    if !r.is_empty() {
+                        let nd: i64 = if r.needed < 1i64 { 1i64 } else { r.needed }
+                        let amt: i64 = if cr { FS_I32_MAX } else { d.comp_amount / nd }
+                        let lim: i64 = d.comp_slot_limit(i, cfg)
+                        let a_s: str = format_big_number(amt)
+                        let l_s: str = format_big_number(lim)
+                        entries.push((r.item_hash, r.meta_id, "${a_s}/${l_s}"))
+                    }
+                    i += 1u64
+                }
+                if !entries.is_empty() {
+                    tt_line("Contents:", TT_GRAY)
+                    tt_emit_item_strip(entries)
+                }
+            }
+        }
+    } else if sp.framed {
+        tt_frame_info(FrameData.empty(), ids, ic)
+    }
+}

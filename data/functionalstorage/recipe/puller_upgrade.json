@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:puller_upgrade",
+  "category": "misc",
+  "pattern": [
+    "ICI",
+    "IDI",
+    "IBI"
+  ],
+  "key": {
+    "B": "#c:dusts/redstone",
+    "C": "minecraft:hopper",
+    "D": "#functionalstorage:drawer",
+    "I": "#c:stones"
+  },
+  "result": {
+    "id": "functionalstorage:puller_upgrade"
+  }
+}

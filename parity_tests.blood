@@ -1,0 +1,362 @@
+namespace functionalstorage
+
+// `SimHost` integration tests exercising Functional Storage's real lifecycle hooks.
+
+priv fn pt_ev(hook_id: u16, pid: u32, x: i32, y: i32, z: i32, face: u8, flags: u32, bh: u64, ih: u64, mid: u32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = hook_id
+    ev.player_id = pid
+    ev.dim = 0i32
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.face = face
+    ev.flags = flags
+    ev.block_hash = bh
+    ev.item_hash = ih
+    ev.meta_id = mid
+    ev
+}
+
+priv fn pt_intern_drawer(mut st: FsLiveState, fd: DrawerNode) -> u32 {
+    st.meta.intern_drawer(fd, true, st.ids, st.items)
+}
+
+priv fn pt_seed_slot(mut st: FsLiveState, pos: BlockCoord, ih: u64, amt: i64) -> i64 {
+    let .Some(i) = st.world.find_node(pos) else { return 0i64 }
+    st.world.insert_item_slot(i, 0u64, ih, 0u32, 64u16, amt, false, false, false, st.cfg, st.tags, st.comp_reg, st.items)
+}
+
+priv fn pt_sh(ih: u64, amt: i64, mid: u32) -> marrow.StackHandle {
+    if ih == 0u64 || amt <= 0i64 { return marrow.stack_handle_empty() }
+    marrow.StackHandle { key: resource.key_from_bits(ih), amount: amt, aux_val: mid.to_u64() }
+}
+
+test "simhost: drawer RMB/double-RMB/LMB, fluid bucket/bottle, generators, pusher/puller, save/load" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let oak1: u64 = ids.block_hash(0u32)
+    let oak4: u64 = ids.block_hash(24u32)
+    let fl1: u64 = ids.block_hash(BLK_FLUID_1)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let south_sm: u32 = content.FACE_SOUTH.to_u32() << 8u32
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Place oak_4 at (0,64,0), oak_1 at (1,64,0), fluid_1 at (2,64,0), all facing SOUTH.
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, oak4, oak4, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, fl1, fl1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Put 10 diamonds in slot 0 and 30 in slot 5; RMB then double-RMB into oak_4 TL (slot 0).
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, pt_sh(dia, 10i64, 0u32))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 5u16, pt_sh(dia, 30i64, 0u32))
+    }
+    marrow.sim_set_event_context(sim, pt_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak4, dia, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.25f32, 0.75f32, 1.0f32, false)))
+    provide { marrow.SimHost(sim) } { on_block_interact() }
+    provide { marrow.SimHost(sim) } { on_server_tick() }
+    marrow.sim_set_event_context(sim, pt_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak4, 0u64, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.25f32, 0.75f32, 1.0f32, false)))
+    provide { marrow.SimHost(sim) } { on_block_interact() }
+
+    // LMB extracts 1 diamond (40 -> 39).
+    marrow.sim_set_event_context(sim, pt_ev(49u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, oak4, 0u64, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.25f32, 0.75f32, 1.0f32, false)))
+    provide { marrow.SimHost(sim) } { on_block_attack() }
+
+    // Empty a water bucket into fluid_1 (1000 mB), then fill a glass bottle (-250 mB -> 750 mB).
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, pt_sh(ids.mc_water_bucket, 1i64, 0u32))
+    }
+    marrow.sim_set_event_context(sim, pt_ev(22u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, fl1, ids.mc_water_bucket, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 1.0f32, false)))
+    provide { marrow.SimHost(sim) } { on_block_interact() }
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, pt_sh(ids.mc_glass_bottle, 1i64, 0u32))
+    }
+    marrow.sim_set_event_context(sim, pt_ev(49u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, fl1, ids.mc_glass_bottle, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 1.0f32, false)))
+    provide { marrow.SimHost(sim) } { on_block_attack() }
+
+    // Install Pusher (EAST) on oak_4 -> pushes 4 diamonds into oak_1 on tick 4!
+    // Install WaterGenerator on fluid_1 -> +2000 mB/tick!
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        let .Some(i0) = sl[0u64].world.find_node(BlockCoord.new(0i32, 0i32, 64i32, 0i32)) else { assert false; return }
+        let .Some(i2) = sl[0u64].world.find_node(BlockCoord.new(0i32, 2i32, 64i32, 0i32)) else { assert false; return }
+        assert sl[0u64].world.nodes[i0].slots[0u64].amount == 39i64
+        assert sl[0u64].world.nodes[i2].tanks[0u64].amount == 750i64
+        sl[0u64].world.nodes[i0].utility_upgrades[0u64] = UpgradeSlot { kind: .Pusher, direction: content.FACE_EAST, target_slot: 0u8 }
+        sl[0u64].world.nodes[i2].utility_upgrades[0u64] = UpgradeSlot.of(.WaterGenerator)
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+        // Advance from tick 1 -> tick 4 (3 ticks).
+        on_server_tick()
+        on_server_tick()
+        on_server_tick()
+        on_world_save()
+        // Simulate restart: open a screen then reload -> screen must be closed (no ghost screen)!
+        let .Some(l2) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let s2: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut l2.value)
+        s2[0u64].screen.kind = .Drawer
+        marrow.state_release<std.Box<FsLiveState>>(move l2)
+        on_world_load()
+        let .Some(l3) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let s3: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut l3.value)
+        assert s3[0u64].screen.kind == .None
+        let .Some(a0) = s3[0u64].world.find_node(BlockCoord.new(0i32, 0i32, 64i32, 0i32)) else { assert false; return }
+        let .Some(a1) = s3[0u64].world.find_node(BlockCoord.new(0i32, 1i32, 64i32, 0i32)) else { assert false; return }
+        let .Some(a2) = s3[0u64].world.find_node(BlockCoord.new(0i32, 2i32, 64i32, 0i32)) else { assert false; return }
+        assert s3[0u64].world.nodes[a0].slots[0u64].amount == 35i64
+        assert s3[0u64].world.nodes[a1].slots[0u64].amount == 4i64
+        assert s3[0u64].world.nodes[a2].tanks[0u64].amount == 6750i64
+        marrow.state_release<std.Box<FsLiveState>>(move l3)
+    }
+}
+
+test "simhost: PortIo item + fluid + CraftEval empty-drawer guard & framed & copy_components" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let oak1: u64 = ids.block_hash(0u32)
+    let framed1: u64 = ids.block_hash(11u32)
+    let fl1: u64 = ids.block_hash(BLK_FLUID_1)
+    let ctrl: u64 = ids.block_hash(BLK_CONTROLLER)
+    let stone: u64 = content.id_hash_full("minecraft:stone")
+    let qtz: u64 = content.id_hash_full("minecraft:quartz_block")
+    let cmp: u64 = content.id_hash_full("minecraft:comparator")
+    let nug: u64 = content.id_hash_full("minecraft:iron_nugget")
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let south_sm: u32 = content.FACE_SOUTH.to_u32() << 8u32
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+    }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, ctrl, ctrl, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, fl1, fl1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Link oak_1 and fluid_1 to controller.
+    let filled_mid: u32 = 0u32
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        assert sl[0u64].world.controller_link(
+            BlockCoord.new(0i32, 0i32, 64i32, 0i32), .Add,
+            [BlockCoord.new(0i32, 1i32, 64i32, 0i32), BlockCoord.new(0i32, 2i32, 64i32, 0i32)],
+            sl[0u64].cfg,
+        )
+        // Also build a filled oak_1 meta_id for CraftEval tests.
+        let fd: DrawerNode = DrawerNode.new(BlockCoord.new(0i32, 0i32, 0i32, 0i32), 0u32, content.FACE_NORTH, content.FACE_DOWN)
+        fd.slots[0u64] = BigSlot { item_hash: dia, meta_id: 0u32, max_stack: 64u16, amount: 77i64 }
+        filled_mid = pt_intern_drawer(mut sl[0u64], fd)
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+    }
+
+    // PortIo INSERT item + fluid through controller!
+    let req_i: marrow.PortIoRequest = marrow.port_io_request_empty()
+    req_i.op = marrow.PORT_IO_OP_INSERT
+    req_i.x = 0i32; req_i.y = 64i32; req_i.z = 0i32
+    req_i.domain = marrow.PORT_DOMAIN_ITEM
+    req_i.resource_hash = dia
+    req_i.amount = 100i64
+    marrow.sim_set_port_io_request(sim, .Some(req_i))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(rep_i) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert rep_i.amount_or_total == 100i64
+
+    let req_f: marrow.PortIoRequest = marrow.port_io_request_empty()
+    req_f.op = marrow.PORT_IO_OP_INSERT
+    req_f.x = 0i32; req_f.y = 64i32; req_f.z = 0i32
+    req_f.domain = marrow.PORT_DOMAIN_FLUID
+    req_f.resource_hash = ids.fluid_lava
+    req_f.amount = 2500i64
+    marrow.sim_set_port_io_request(sim, .Some(req_f))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(rep_f) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert rep_f.amount_or_total == 2500i64
+
+    // CraftEval: storage_controller accepts empty oak_1, REJECTS filled oak_1!
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        let s: FsStack = FsStack.new(stone, 0u32, 64u16, 1i64)
+        let q: FsStack = FsStack.new(qtz, 0u32, 64u16, 1i64)
+        let c: FsStack = FsStack.new(cmp, 0u32, 64u16, 1i64)
+        let d_empty: FsStack = FsStack.new(oak1, 0u32, 64u16, 1i64)
+        let d_full: FsStack = FsStack.new(oak1, filled_mid, 1u16, 1i64)
+        let rh: u64 = content.id_hash_full("functionalstorage:storage_controller")
+        assert eval_custom_recipe(rh, 3u32, 3u32, [s, q, s, d_empty, c, d_empty, s, q, s], sl[0u64].ids, sl[0u64].items, sl[0u64].meta).is_some()
+        assert eval_custom_recipe(rh, 3u32, 3u32, [s, q, s, d_full, c, d_empty, s, q, s], sl[0u64].ids, sl[0u64].items, sl[0u64].meta).is_none()
+
+        // framed_1_from_simple PRESERVES the 77 diamonds!
+        let ng: FsStack = FsStack.new(nug, 0u32, 64u16, 1i64)
+        let frh: u64 = content.id_hash_full("functionalstorage:framed_1_from_simple")
+        let .Some(co) = eval_custom_recipe(frh, 3u32, 3u32, [ng, ng, ng, ng, d_full, ng, ng, ng, ng], sl[0u64].ids, sl[0u64].items, sl[0u64].meta) else { assert false; return }
+        assert co.item_hash == framed1 && co.include_tile
+        let .Some(nd) = co.node else { assert false; return }
+        assert nd.slots[0u64].amount == 77i64
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+    }
+
+    // Also run a render frame under SimHost to verify zero traps.
+    provide { marrow.SimHost(sim) } {
+        on_world_render_instanced()
+        on_shutdown()
+    }
+}
+
+test "simhost: linking tool Ender copy/paste safety & config tool mode cycling & offhand configure" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let ender: u64 = ids.block_hash(BLK_ENDER)
+    let oak1: u64 = ids.block_hash(0u32)
+    let lt: u64 = ids.item_hash(ITM_LINKING_TOOL)
+    let ct: u64 = ids.item_hash(ITM_CONFIG_TOOL)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let south_sm: u32 = content.FACE_SOUTH.to_u32() << 8u32
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+    }
+    // Place two ender drawers with distinct frequencies.
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, ender, ender, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, ender, ender, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Put 5 diamonds in ender #2 so pasting onto it requires the 2-step safety warning.
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        assert pt_seed_slot(mut sl[0u64], BlockCoord.new(0i32, 1i32, 64i32, 0i32), dia, 5i64) == 5i64
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, pt_sh(lt, 1i64, 0u32))
+    }
+
+    // LMB ender #1 with linking tool -> stores freq1.
+    marrow.sim_set_event_context(sim, pt_ev(49u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, ender, lt, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_attack() }
+
+    // First RMB ender #2 -> warning (freq NOT changed yet!).
+    marrow.sim_set_event_context(sim, pt_ev(25u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, marrow.EV_FLAG_USE_FIRST, ender, lt, 0u32))
+    provide { marrow.SimHost(sim) } { on_item_action() }
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        assert !std.bytes.eq(sl[0u64].world.nodes[0u64].ender_freq, sl[0u64].world.nodes[1u64].ender_freq)
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+    }
+
+    // Second Sneak+RMB ender #2 -> overrides safety and shares freq1!
+    marrow.sim_set_event_context(sim, pt_ev(25u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, marrow.EV_FLAG_USE_FIRST | 1u32, ender, lt, 0u32))
+    provide { marrow.SimHost(sim) } { on_item_action() }
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        assert std.bytes.eq(sl[0u64].world.nodes[0u64].ender_freq, sl[0u64].world.nodes[1u64].ender_freq)
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+    }
+
+    // Offhand ConfigurationTool (default Locking) auto-locks placed oak_1!
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 40u16, pt_sh(ct, 1i64, 0u32))
+    }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_place()
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        let .Some(oi) = sl[0u64].world.find_node(BlockCoord.new(0i32, 2i32, 64i32, 0i32)) else { assert false; return }
+        assert sl[0u64].world.nodes[oi].locked
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+    }
+}
+
+test "simhost: collector fluid source (plain + waterlogged), dripping/obsidian, spoofed C2S reject, config round-trip" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let fl1: u64 = ids.block_hash(BLK_FLUID_1)
+    let oak1: u64 = ids.block_hash(0u32)
+    let south_sm: u32 = content.FACE_SOUTH.to_u32() << 8u32
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 100.0f64, y: 64.0f64, z: 100.0f64 }) // out of reach!
+    marrow.sim_register_block_state(sim, 10u32, "minecraft:air", true, 0u32, 0.0f32, [])
+    marrow.sim_register_block_state(sim, 11u32, "minecraft:water", true, marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE, 100.0f32, [])
+    marrow.sim_register_block_state(sim, 12u32, "minecraft:lava", true, marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_FLUID_SOURCE, 100.0f32, [])
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, 11u32) // water source above fluid_1
+    }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, fl1, fl1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        let .Some(fi) = sl[0u64].world.find_node(BlockCoord.new(0i32, 0i32, 64i32, 0i32)) else { assert false; return }
+        let .Some(oi) = sl[0u64].world.find_node(BlockCoord.new(0i32, 1i32, 64i32, 0i32)) else { assert false; return }
+        sl[0u64].world.nodes[fi].utility_upgrades[0u64] = UpgradeSlot { kind: .Collector, direction: content.FACE_UP, target_slot: 0u8 }
+        sl[0u64].world.nodes[oi].utility_upgrades[0u64] = UpgradeSlot.of(.Obsidian)
+        // Spoofed out-of-reach SetPriority from player 2 (100 blocks away) MUST be ignored!
+        hk_handle_c2s(mut sl[0u64], 2u32, .SetPriority { pos: BlockCoord.new(0i32, 1i32, 64i32, 0i32), priority: 999i32 }, 1u64)
+        assert sl[0u64].world.nodes[oi].priority == 0i32
+        // In-reach SetPriority from player 1 succeeds!
+        hk_handle_c2s(mut sl[0u64], 1u32, .SetPriority { pos: BlockCoord.new(0i32, 1i32, 64i32, 0i32), priority: 55i32 }, 1u64)
+        assert sl[0u64].world.nodes[oi].priority == 55i32
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+
+        // Tick 12 times (upgrade_tick * 3 = 12) -> collector picks up water source (1000 mB) and replaces with air!
+        let t: u32 = 0u32
+        while t < 12u32 { on_server_tick(); t += 1u32 }
+        assert marrow.WorldRead.get_block(0i32, 0i32, 65i32, 0i32) == 10u32
+
+        // Jump to tick 299 -> tick 300 -> obsidian generator produces 1 obsidian!
+        let .Some(l2) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let s2: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut l2.value)
+        let .Some(fi2) = s2[0u64].world.find_node(BlockCoord.new(0i32, 0i32, 64i32, 0i32)) else { assert false; return }
+        assert s2[0u64].world.nodes[fi2].tanks[0u64].amount == 1000i64
+        s2[0u64].server_tick = 299u64
+        marrow.state_release<std.Box<FsLiveState>>(move l2)
+        on_server_tick()
+
+        let .Some(l3) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let s3: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut l3.value)
+        let .Some(oi3) = s3[0u64].world.find_node(BlockCoord.new(0i32, 1i32, 64i32, 0i32)) else { assert false; return }
+        assert s3[0u64].world.nodes[oi3].slots[0u64].item_hash == ids.mc_obsidian
+        assert s3[0u64].world.nodes[oi3].slots[0u64].amount == 1i64
+        marrow.state_release<std.Box<FsLiveState>>(move l3)
+
+        // Config save/load round-trip.
+        let c: FsConfig = FsConfig.defaults()
+        c.copper_multiplier = 12i32
+        c.drawer_render_range = 32i32
+        c.drawer_render_thickness_milli = 250i32
+        c.save_to_save()
+        let c2: FsConfig = FsConfig.load_from_save()
+        assert c2.copper_multiplier == 12i32 && c2.drawer_render_range == 32i32 && c2.drawer_render_thickness_milli == 250i32
+    }
+}

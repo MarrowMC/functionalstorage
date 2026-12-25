@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:linking_tool",
+  "category": "misc",
+  "pattern": [
+    "PPG",
+    "PDG",
+    "PEP"
+  ],
+  "key": {
+    "D": "#functionalstorage:drawer",
+    "E": "minecraft:diamond",
+    "G": "#c:ingots/gold",
+    "P": "minecraft:paper"
+  },
+  "result": {
+    "id": "functionalstorage:linking_tool"
+  }
+}

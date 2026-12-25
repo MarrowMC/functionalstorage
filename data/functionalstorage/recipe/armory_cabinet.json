@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:armory_cabinet",
+  "category": "misc",
+  "pattern": [
+    "ICI",
+    "CDC",
+    "IBI"
+  ],
+  "key": {
+    "B": "#c:ingots/netherite",
+    "C": "#functionalstorage:drawer",
+    "D": "minecraft:comparator",
+    "I": "#c:stones"
+  },
+  "result": {
+    "id": "functionalstorage:armory_cabinet"
+  }
+}
