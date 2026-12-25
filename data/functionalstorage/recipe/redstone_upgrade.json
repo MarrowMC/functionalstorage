@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:redstone_upgrade",
+  "category": "misc",
+  "pattern": [
+    "IBI",
+    "CDC",
+    "IBI"
+  ],
+  "key": {
+    "B": "minecraft:redstone_block",
+    "C": "minecraft:comparator",
+    "D": "#functionalstorage:drawer",
+    "I": "minecraft:redstone"
+  },
+  "result": {
+    "id": "functionalstorage:redstone_upgrade"
+  }
+}

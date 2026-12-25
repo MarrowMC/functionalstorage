@@ -1,0 +1,17 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:oak_drawer_alternate_x1",
+  "category": "misc",
+  "pattern": [
+    "PPP",
+    "PCP",
+    "PPP"
+  ],
+  "key": {
+    "C": "#c:chests/wooden",
+    "P": "minecraft:oak_planks"
+  },
+  "result": {
+    "id": "functionalstorage:oak_1"
+  }
+}

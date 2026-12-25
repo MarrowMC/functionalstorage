@@ -1,0 +1,28 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:framed_4_from_simple",
+  "category": "misc",
+  "pattern": [
+    "PCP"
+  ],
+  "key": {
+    "C": [
+      "functionalstorage:oak_4",
+      "functionalstorage:spruce_4",
+      "functionalstorage:birch_4",
+      "functionalstorage:jungle_4",
+      "functionalstorage:acacia_4",
+      "functionalstorage:dark_oak_4",
+      "functionalstorage:crimson_4",
+      "functionalstorage:warped_4",
+      "functionalstorage:mangrove_4",
+      "functionalstorage:cherry_4",
+      "functionalstorage:pale_oak_4",
+      "functionalstorage:fluid_4"
+    ],
+    "P": "#c:nuggets/iron"
+  },
+  "result": {
+    "id": "functionalstorage:framed_4"
+  }
+}

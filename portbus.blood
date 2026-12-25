@@ -1,0 +1,537 @@
+namespace functionalstorage
+
+// Dynamic multi-slot `PortBus` (`.PortIo`, `PORT_FLAG_DYNAMIC`) and vanilla
+// hopper/dropper (`MarrowPortWorldlyContainer`) bridge for BOTH:
+// - `PORT_DOMAIN_ITEM`: standard, compacting, simple compacting, ender,
+//   controller, controller extension, and 4,096-slot armory cabinet.
+// - `PORT_DOMAIN_FLUID`: fluid drawers (1/2/4, framed), controller, and
+//   controller extension.
+
+/// One registered dynamic `PortBus` endpoint.
+@derive(Copy, Eq)
+pub struct FsPortEndpoint {
+    /// Block coordinate.
+    pub pos: BlockCoord
+    /// `PORT_DOMAIN_ITEM` or `PORT_DOMAIN_FLUID`.
+    pub domain: u64
+    /// Last applied `PORT_FLAG_*` bitmask.
+    pub flags: u32
+}
+
+priv fn pb_find(eps: Vec<FsPortEndpoint>, pos: BlockCoord, domain: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < eps.len() {
+        if eps[i].pos == pos && eps[i].domain == domain { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pb_reg(mut eps: Vec<FsPortEndpoint>, pos: BlockCoord, domain: u64, filtered: bool) needs { marrow.WorldWrite } {
+    let want: u32 = marrow.PORT_FLAG_DYNAMIC | (if filtered { marrow.PORT_FLAG_FILTERED } else { 0u32 })
+    if pb_find(eps, pos, domain) is .Some(ei) {
+        if eps[ei].flags != want {
+            if marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, want) {
+                eps[ei].flags = want
+            }
+        }
+        return
+    }
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, marrow.PORT_ACCESS_BOTH, FS_I32_MAX) {
+        let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, want)
+        eps.push(FsPortEndpoint { pos: pos, domain: domain, flags: want })
+    }
+}
+
+/// Registers/updates `PortBus` endpoint(s) for a `DrawerNode`.
+pub fn portbus_publish_node(mut eps: Vec<FsPortEndpoint>, w: FsWorld, ni: u64) needs { marrow.WorldWrite } {
+    if ni >= w.nodes.len() { return }
+    let pos: BlockCoord = w.nodes[ni].pos
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    let locked: bool = w.node_is_locked(ni)
+    if block_is_item_drawer(sp) {
+        pb_reg(mut eps, pos, marrow.PORT_DOMAIN_ITEM, locked)
+    } else if sp.kind == .FluidDrawer {
+        pb_reg(mut eps, pos, marrow.PORT_DOMAIN_FLUID, locked)
+    } else if sp.kind == .Controller || sp.kind == .ControllerExtension {
+        pb_reg(mut eps, pos, marrow.PORT_DOMAIN_ITEM, false)
+        pb_reg(mut eps, pos, marrow.PORT_DOMAIN_FLUID, false)
+    }
+}
+
+/// Registers the `PORT_DOMAIN_ITEM` endpoint for an `ArmoryCabinet`.
+pub fn portbus_publish_armory(mut eps: Vec<FsPortEndpoint>, pos: BlockCoord) needs { marrow.WorldWrite } {
+    pb_reg(mut eps, pos, marrow.PORT_DOMAIN_ITEM, true)
+}
+
+/// Unregisters all `PortBus` endpoints at `pos` (both item and fluid if present).
+pub fn portbus_unregister_pos(mut eps: Vec<FsPortEndpoint>, pos: BlockCoord) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < eps.len() {
+        if eps[i].pos == pos {
+            let dom: u64 = eps[i].domain
+            let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, dom)
+            let last: u64 = eps.len() - 1u64
+            if i != last { eps[i] = eps[last] }
+            let _ = try { eps.pop()? } catch { NotFound { .. } => FsPortEndpoint { pos: pos, domain: dom, flags: 0u32 } }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Unregisters all tracked `PortBus` endpoints.
+pub fn portbus_unregister_all(mut eps: Vec<FsPortEndpoint>) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < eps.len() {
+        let ep: FsPortEndpoint = eps[i]
+        let _ = marrow.WorldWrite.port_unregister(ep.pos.dim, ep.pos.x, ep.pos.y, ep.pos.z, mesh.FACE_NONE, ep.domain)
+        i += 1u64
+    }
+    eps.clear()
+}
+
+/// Registers `PortBus` endpoints for every node and armory cabinet in `w`.
+pub fn portbus_register_all(mut eps: Vec<FsPortEndpoint>, w: FsWorld) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        portbus_publish_node(mut eps, w, i)
+        i += 1u64
+    }
+    let a: u64 = 0u64
+    while a < w.armories.len() {
+        portbus_publish_armory(mut eps, w.armories[a].pos)
+        a += 1u64
+    }
+}
+
+/// Checks whether `(item_hash, meta_id)` is eligible for an `ArmoryCabinet` using live `WorldRead` + `Data`.
+pub fn check_armory_certified_live(
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    tp: TagPolicy,
+    meta: FsMetaStore,
+    item_hash: u64,
+    meta_id: u32,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    if item_hash == 0u64 { return false }
+    let ms: u16 = ic.max_stack_of(ids, item_hash)
+    let md: u32 = 0u32
+    let ec: u32 = 0u32
+    let is_cont: bool = false
+    let is_eq: bool = false
+    if marrow.WorldRead.item_details_for(item_hash, meta_id) is .Some(det) {
+        if det.max_stack > 0u32 && det.max_stack <= 255u32 { ms = det.max_stack.to_u16() }
+        md = det.max_damage
+        ec = det.enchant_count
+        is_cont = (det.flags & (marrow.ITEM_FLAG_HAS_CONTAINER | marrow.ITEM_FLAG_HAS_BUNDLE)) != 0u32
+        is_eq = marrow.item_equippable_slot(det.flags) != 0u8
+    }
+    let is_jb: bool = meta.has_jukebox_playable(meta_id)
+    let in_tag: bool = marrow.Data.tag_has(ids.tag_armory_insertable, resource.key_from_bits(item_hash))
+    armory_is_certified(ids, ic, tp, item_hash, ms, md, ec, is_cont, is_eq, is_jb, in_tag)
+}
+
+/// Handles a single synchronous `.PortIo` request and replies via `marrow.port_io_reply_*`.
+/// Returns `true` when authoritative world state was mutated.
+pub fn handle_port_io(
+    req: marrow.PortIoRequest,
+    mut w: FsWorld,
+    meta: FsMetaStore,
+    cfg: FsConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    tp: TagPolicy,
+    reg: CompTierRegistry,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let pos: BlockCoord = BlockCoord.new(req.dim, req.x, req.y, req.z)
+    if req.domain == marrow.PORT_DOMAIN_FLUID {
+        return pb_handle_fluid(req, pos, mut w, cfg, tp)
+    }
+    if req.domain != marrow.PORT_DOMAIN_ITEM {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return false
+    }
+
+    // Armory Cabinet (exposes compact occupied slots `0..occupied` + 1 empty slot
+    // when not full, so vanilla hoppers and 512-slot terminals can always reach
+    // items stored at high backing indices like slot 3000!).
+    if w.find_armory(pos) is .Some(ai) {
+        return pb_handle_armory(req, ai, mut w, meta, cfg, ids, ic, tp)
+    }
+
+    let .Some(ni) = w.find_node(pos) else {
+        if req.op == marrow.PORT_IO_OP_QUERY {
+            let _ = marrow.port_io_reply_slots(0u32, [])
+        } else {
+            let _ = marrow.port_io_reply_amount(0i64)
+        }
+        return false
+    }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if sp.kind == .Controller || sp.kind == .ControllerExtension {
+        let .Some(cp) = w.resolve_controller(pos) else {
+            if req.op == marrow.PORT_IO_OP_QUERY {
+                let _ = marrow.port_io_reply_slots(0u32, [])
+            } else {
+                let _ = marrow.port_io_reply_amount(0i64)
+            }
+            return false
+        }
+        return pb_handle_controller_item(req, cp, mut w, cfg, ids, ic, tp, reg)
+    }
+    if !block_is_item_drawer(sp) {
+        if req.op == marrow.PORT_IO_OP_QUERY {
+            let _ = marrow.port_io_reply_slots(0u32, [])
+        } else {
+            let _ = marrow.port_io_reply_amount(0i64)
+        }
+        return false
+    }
+
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let total: u64 = w.item_slot_count(ni)
+        let start: u64 = req.slot_start.to_u64()
+        let want: u64 = pb_clamp_page(req.amount)
+        let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        let locked: bool = w.node_is_locked(ni)
+        let fl: u32 = marrow.PORT_FLAG_DYNAMIC | (if locked { marrow.PORT_FLAG_FILTERED } else { 0u32 })
+        let i: u64 = start
+        while i < total && page.len() < want {
+            let (ih, im, _ms, amt, cap): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, i, cfg, ic, ids)
+            page.push(marrow.PortSlotView {
+                resource_hash: if amt > 0i64 || locked { ih } else { 0u64 },
+                amount: amt,
+                capacity: cap,
+                meta_id: if amt > 0i64 || locked { im } else { 0u32 },
+                flags: fl,
+            })
+            i += 1u64
+        }
+        let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
+        return false
+    }
+
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        let ms: u16 = pb_item_max_stack(req.resource_hash, req.meta_id, ids, ic)
+        let moved: i64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY {
+            w.insert_item_any(ni, req.resource_hash, req.meta_id, ms, req.amount, req.simulate, true, cfg, tp, reg, ic)
+        } else {
+            w.insert_item_slot(ni, req.slot_start.to_u64(), req.resource_hash, req.meta_id, ms, req.amount, req.simulate, false, false, cfg, tp, reg, ic)
+        }
+        let _ = marrow.port_io_reply_amount(moved)
+        return !req.simulate && moved > 0i64
+    }
+
+    if req.op == marrow.PORT_IO_OP_EXTRACT {
+        let moved: i64 = 0i64
+        if req.slot_start == marrow.PORT_IO_SLOT_ANY {
+            let rem: i64 = req.amount
+            let s: u64 = 0u64
+            while s < sp.slots.to_u64() && rem > 0i64 {
+                let got: FsStack = w.extract_item_slot(ni, s, req.resource_hash, req.meta_id, rem, req.simulate, ic, ids)
+                moved += got.count
+                rem -= got.count
+                s += 1u64
+            }
+        } else {
+            let got: FsStack = w.extract_item_slot(ni, req.slot_start.to_u64(), req.resource_hash, req.meta_id, req.amount, req.simulate, ic, ids)
+            moved = got.count
+        }
+        let _ = marrow.port_io_reply_amount(moved)
+        return !req.simulate && moved > 0i64
+    }
+    let _ = marrow.port_io_reply_amount(0i64)
+    false
+}
+
+priv fn pb_handle_controller_item(
+    req: marrow.PortIoRequest,
+    ctrl_pos: BlockCoord,
+    mut w: FsWorld,
+    cfg: FsConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    tp: TagPolicy,
+    reg: CompTierRegistry,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let refs: Vec<CtrlSlotRef> = w.controller_item_slots(ctrl_pos, cfg, true)
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let total: u64 = refs.len()
+        let start: u64 = req.slot_start.to_u64()
+        let want: u64 = pb_clamp_page(req.amount)
+        let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        let i: u64 = start
+        while i < total && page.len() < want {
+            let rf: CtrlSlotRef = refs[i]
+            let locked: bool = w.node_is_locked(rf.node_idx)
+            let (ih, im, _ms, amt, cap): (u64, u32, u16, i64, i64) = w.item_slot_view(rf.node_idx, rf.slot, cfg, ic, ids)
+            page.push(marrow.PortSlotView {
+                resource_hash: if amt > 0i64 || locked { ih } else { 0u64 },
+                amount: amt,
+                capacity: cap,
+                meta_id: if amt > 0i64 || locked { im } else { 0u32 },
+                flags: marrow.PORT_FLAG_DYNAMIC | (if locked { marrow.PORT_FLAG_FILTERED } else { 0u32 }),
+            })
+            i += 1u64
+        }
+        let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
+        return false
+    }
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        let ms: u16 = pb_item_max_stack(req.resource_hash, req.meta_id, ids, ic)
+        let moved: i64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY {
+            w.controller_insert_item(ctrl_pos, req.resource_hash, req.meta_id, ms, req.amount, req.simulate, true, cfg, tp, reg, ic)
+        } else if req.slot_start.to_u64() < refs.len() {
+            let rf: CtrlSlotRef = refs[req.slot_start.to_u64()]
+            w.insert_item_slot(rf.node_idx, rf.slot, req.resource_hash, req.meta_id, ms, req.amount, req.simulate, false, false, cfg, tp, reg, ic)
+        } else {
+            0i64
+        }
+        let _ = marrow.port_io_reply_amount(moved)
+        return !req.simulate && moved > 0i64
+    }
+    if req.op == marrow.PORT_IO_OP_EXTRACT {
+        let moved: i64 = 0i64
+        if req.slot_start == marrow.PORT_IO_SLOT_ANY {
+            let rem: i64 = req.amount
+            let i: u64 = 0u64
+            while i < refs.len() && rem > 0i64 {
+                let rf: CtrlSlotRef = refs[i]
+                let got: FsStack = w.extract_item_slot(rf.node_idx, rf.slot, req.resource_hash, req.meta_id, rem, req.simulate, ic, ids)
+                moved += got.count
+                rem -= got.count
+                i += 1u64
+            }
+        } else if req.slot_start.to_u64() < refs.len() {
+            let rf: CtrlSlotRef = refs[req.slot_start.to_u64()]
+            let got: FsStack = w.extract_item_slot(rf.node_idx, rf.slot, req.resource_hash, req.meta_id, req.amount, req.simulate, ic, ids)
+            moved = got.count
+        }
+        let _ = marrow.port_io_reply_amount(moved)
+        return !req.simulate && moved > 0i64
+    }
+    let _ = marrow.port_io_reply_amount(0i64)
+    false
+}
+
+priv fn pb_handle_armory(
+    req: marrow.PortIoRequest,
+    ai: u64,
+    mut w: FsWorld,
+    meta: FsMetaStore,
+    cfg: FsConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    tp: TagPolicy,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let cap: u32 = cfg.armory_cabinet_size
+    let occ: u64 = w.armories[ai].entries.len()
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let total: u64 = if occ < cap.to_u64() { occ + 1u64 } else { occ }
+        let start: u64 = req.slot_start.to_u64()
+        let want: u64 = pb_clamp_page(req.amount)
+        let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        let i: u64 = start
+        while i < total && page.len() < want {
+            if i < occ {
+                let e: ArmoryEntry = w.armories[ai].entries[i]
+                page.push(marrow.PortSlotView {
+                    resource_hash: e.item_hash,
+                    amount: 1i64,
+                    capacity: 1i64,
+                    meta_id: e.meta_id,
+                    flags: marrow.PORT_FLAG_DYNAMIC | marrow.PORT_FLAG_FILTERED,
+                })
+            } else {
+                page.push(marrow.PortSlotView {
+                    resource_hash: 0u64,
+                    amount: 0i64,
+                    capacity: 1i64,
+                    meta_id: 0u32,
+                    flags: marrow.PORT_FLAG_DYNAMIC | marrow.PORT_FLAG_FILTERED,
+                })
+            }
+            i += 1u64
+        }
+        let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
+        return false
+    }
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        if req.amount <= 0i64 || !check_armory_certified_live(ids, ic, tp, meta, req.resource_hash, req.meta_id) {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        let free_cnt: u64 = if cap.to_u64() > occ { cap.to_u64() - occ } else { 0u64 }
+        let max_ins: i64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY { req.amount } else { 1i64 }
+        let take: i64 = if max_ins < free_cnt.to_i64() { max_ins } else { free_cnt.to_i64() }
+        if take <= 0i64 {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        if !req.simulate {
+            let k: i64 = 0i64
+            while k < take {
+                let .Some(fs) = w.armories[ai].first_free_slot(cap) else { break }
+                let _ = w.armories[ai].set(fs, req.resource_hash, req.meta_id, cap)
+                k += 1i64
+            }
+            w.revision += 1u64
+        }
+        let _ = marrow.port_io_reply_amount(take)
+        return !req.simulate
+    }
+    if req.op == marrow.PORT_IO_OP_EXTRACT {
+        if req.amount <= 0i64 || occ == 0u64 {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        if req.slot_start != marrow.PORT_IO_SLOT_ANY {
+            let idx: u64 = req.slot_start.to_u64()
+            if idx < occ {
+                let e: ArmoryEntry = w.armories[ai].entries[idx]
+                if req.resource_hash == 0u64 || (e.item_hash == req.resource_hash && e.meta_id == req.meta_id) {
+                    if !req.simulate {
+                        let _ = w.armories[ai].set(e.slot, 0u64, 0u32, FS_ARMORY_HARD_MAX)
+                        w.revision += 1u64
+                    }
+                    let _ = marrow.port_io_reply_amount(1i64)
+                    return !req.simulate
+                }
+            }
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        let moved: i64 = 0i64
+        let i: u64 = 0u64
+        while i < w.armories[ai].entries.len() && moved < req.amount {
+            let e: ArmoryEntry = w.armories[ai].entries[i]
+            if req.resource_hash == 0u64 || (e.item_hash == req.resource_hash && e.meta_id == req.meta_id) {
+                moved += 1i64
+                if !req.simulate {
+                    let _ = w.armories[ai].set(e.slot, 0u64, 0u32, FS_ARMORY_HARD_MAX)
+                    w.revision += 1u64
+                } else {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        let _ = marrow.port_io_reply_amount(moved)
+        return !req.simulate && moved > 0i64
+    }
+    let _ = marrow.port_io_reply_amount(0i64)
+    false
+}
+
+priv fn pb_handle_fluid(
+    req: marrow.PortIoRequest,
+    pos: BlockCoord,
+    mut w: FsWorld,
+    cfg: FsConfig,
+    tp: TagPolicy,
+) -> bool needs { marrow.WorldWrite } {
+    let .Some(ni) = w.find_node(pos) else {
+        if req.op == marrow.PORT_IO_OP_QUERY { let _ = marrow.port_io_reply_slots(0u32, []) }
+        else { let _ = marrow.port_io_reply_amount(0i64) }
+        return false
+    }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    let refs: Vec<CtrlSlotRef> = if sp.kind == .FluidDrawer {
+        let v: Vec<CtrlSlotRef> = Vec.with_capacity<CtrlSlotRef>(sp.slots.to_u64())
+        let s: u64 = 0u64
+        while s < sp.slots.to_u64() { v.push(CtrlSlotRef { node_idx: ni, slot: s }); s += 1u64 }
+        v
+    } else if sp.kind == .Controller || sp.kind == .ControllerExtension {
+        match w.resolve_controller(pos) {
+            .Some(cp) => w.controller_fluid_slots(cp, cfg),
+            .None => Vec.new<CtrlSlotRef>(),
+        }
+    } else {
+        Vec.new<CtrlSlotRef>()
+    }
+
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let total: u64 = refs.len()
+        let start: u64 = req.slot_start.to_u64()
+        let want: u64 = pb_clamp_page(req.amount)
+        let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        let i: u64 = start
+        while i < total && page.len() < want {
+            let rf: CtrlSlotRef = refs[i]
+            let t: FluidTank = w.nodes[rf.node_idx].tanks[rf.slot]
+            let locked: bool = w.nodes[rf.node_idx].locked
+            let creative: bool = w.nodes[rf.node_idx].is_creative()
+            let cap: i64 = w.nodes[rf.node_idx].fluid_tank_capacity(cfg)
+            let amt: i64 = if creative && t.fluid_hash != 0u64 { FS_I32_MAX } else { t.amount }
+            let fh: u64 = if t.fluid_hash != 0u64 { t.fluid_hash } else if locked { t.filter_hash } else { 0u64 }
+            page.push(marrow.PortSlotView {
+                resource_hash: fh,
+                amount: amt,
+                capacity: cap,
+                meta_id: 0u32,
+                flags: marrow.PORT_FLAG_DYNAMIC | (if locked { marrow.PORT_FLAG_FILTERED } else { 0u32 }),
+            })
+            i += 1u64
+        }
+        let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
+        return false
+    }
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        let moved: i64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY {
+            if sp.kind == .FluidDrawer {
+                w.insert_fluid_any(ni, req.resource_hash, req.amount, req.simulate, cfg, tp)
+            } else if w.resolve_controller(pos) is .Some(cp) {
+                w.controller_insert_fluid(cp, req.resource_hash, req.amount, req.simulate, cfg, tp)
+            } else {
+                0i64
+            }
+        } else if req.slot_start.to_u64() < refs.len() {
+            let rf: CtrlSlotRef = refs[req.slot_start.to_u64()]
+            w.insert_fluid_tank(rf.node_idx, rf.slot, req.resource_hash, req.amount, req.simulate, cfg, tp)
+        } else {
+            0i64
+        }
+        let _ = marrow.port_io_reply_amount(moved)
+        return !req.simulate && moved > 0i64
+    }
+    if req.op == marrow.PORT_IO_OP_EXTRACT {
+        let moved: i64 = 0i64
+        if req.slot_start == marrow.PORT_IO_SLOT_ANY {
+            let rem: i64 = req.amount
+            let i: u64 = 0u64
+            while i < refs.len() && rem > 0i64 {
+                let rf: CtrlSlotRef = refs[i]
+                let (_fh, got): (u64, i64) = w.extract_fluid_tank(rf.node_idx, rf.slot, req.resource_hash, rem, req.simulate)
+                moved += got
+                rem -= got
+                i += 1u64
+            }
+        } else if req.slot_start.to_u64() < refs.len() {
+            let rf: CtrlSlotRef = refs[req.slot_start.to_u64()]
+            let (_fh, got): (u64, i64) = w.extract_fluid_tank(rf.node_idx, rf.slot, req.resource_hash, req.amount, req.simulate)
+            moved = got
+        }
+        let _ = marrow.port_io_reply_amount(moved)
+        return !req.simulate && moved > 0i64
+    }
+    let _ = marrow.port_io_reply_amount(0i64)
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pb_clamp_page(amount: i64) -> u64 {
+    if amount <= 0i64 { 0u64 }
+    else if amount.to_u64() > marrow.PORT_IO_MAX_SLOTS { marrow.PORT_IO_MAX_SLOTS }
+    else { amount.to_u64() }
+}
+
+priv fn pb_item_max_stack(item_hash: u64, meta_id: u32, ids: IdCatalog, ic: ItemCatalog) -> u16 needs { marrow.WorldRead } {
+    if marrow.WorldRead.item_details_for(item_hash, meta_id) is .Some(det) {
+        if det.max_stack > 0u32 && det.max_stack <= 255u32 {
+            return det.max_stack.to_u16()
+        }
+    }
+    ic.max_stack_of(ids, item_hash)
+}

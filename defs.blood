@@ -1,0 +1,217 @@
+namespace functionalstorage
+
+// Declarative `MCNT` content registration harvested automatically by
+// `marrow fuse --compile` via `pub fn register_content`.
+
+/// Custom `MBSP` 6-way direction property for 24-way drawer roll (`subfacing`).
+pub const PROP_PATH_SUBFACING: str = "subfacing"
+/// Custom `MBSP` boolean property for drawer/controller lock state (`locked`).
+pub const PROP_PATH_LOCKED: str = "locked"
+
+priv fn def_make_block(sp: BlockSpec) -> content.BlockDef {
+    let (hardness, blast, light, tool, map_color): (f32, f32, u8, u16, u32) = match sp.kind {
+        .StandardDrawer => (2.0f32, 3.0f32, 0u8, content.TOOL_AXE, 0xFF8F_7748u32),
+        .FluidDrawer => (1.5f32, 6.0f32, 0u8, content.TOOL_PICKAXE, 0xFF70_7070u32),
+        .CompactingDrawer => (1.5f32, 6.0f32, 0u8, content.TOOL_PICKAXE, 0xFF70_7070u32),
+        .SimpleCompactingDrawer => (1.5f32, 6.0f32, 0u8, content.TOOL_PICKAXE, 0xFF70_7070u32),
+        .Controller => (5.0f32, 6.0f32, 0u8, content.TOOL_PICKAXE, 0xFFA7_A7A7u32),
+        .ControllerExtension => (5.0f32, 6.0f32, 0u8, content.TOOL_PICKAXE, 0xFFA7_A7A7u32),
+        .ArmoryCabinet => (5.0f32, 6.0f32, 0u8, content.TOOL_PICKAXE, 0xFFA7_A7A7u32),
+        .EnderDrawer => (22.5f32, 600.0f32, 7u8, content.TOOL_PICKAXE, 0xFF19_1919u32),
+    }
+    let render_layer: u8 = if sp.framed {
+        content.RENDER_TRANSLUCENT
+    } else if sp.kind == .ArmoryCabinet {
+        content.RENDER_SOLID
+    } else {
+        content.RENDER_CUTOUT
+    }
+    let drawer_flags: u32 = content.BLK_ATTACK_INTERACT
+        | content.BLK_HAS_COMPARATOR
+        | content.BLK_EMITS_REDSTONE
+        | content.BLK_NO_SUFFOCATE
+        | content.BLK_NO_REDSTONE_CONDUCT
+    let flags: u32 = if block_is_drawer(sp) {
+        drawer_flags
+    } else if sp.framed {
+        content.BLK_NO_SUFFOCATE
+    } else {
+        content.BLK_OPAQUE
+    }
+    let state_bits: u16 = if sp.twenty_four_way {
+        content.STATE_FACING_6
+    } else {
+        content.STATE_FACING
+    }
+    content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness: hardness,
+        blast_res: blast,
+        light_level: light,
+        min_tool_tier: 0u8,
+        tool_kind_mask: tool,
+        render_layer: render_layer,
+        flags: flags,
+        state_bits: state_bits,
+        model_id: 0u32,
+        loot_table_id: 0u32,
+        map_color: map_color,
+    }
+}
+
+priv fn def_make_item(max_stack: u16, category: u8, block_id: u32, flags: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack: max_stack,
+        durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category: category,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 1.0f32,
+        harvest_tier: 0u8,
+        enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap: 0u64,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags: flags,
+        block_id: block_id,
+        model_id: 0u32,
+        tab_id: content.CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+/// Registers all 52 Functional Storage blocks, `MBSP` state properties (`subfacing`,
+/// `locked`), `BlockSound` presets, `MBLX` `PUSH_IMMOVEABLE` extras, all 69 items
+/// (52 block items + 17 standalone items), and the `functionalstorage:main` creative tab.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let sub_spec: content.StatePropSpec = content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_DIR,
+        bit_width: 3u8,
+        value_count: 6u16,
+        min_val: 0i16,
+        default_val: 0u16, // Direction.DOWN (0)
+    }
+    let lock_spec: content.StatePropSpec = content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_BOOL,
+        bit_width: 1u8,
+        value_count: 2u16,
+        min_val: 0i16,
+        default_val: 0u16, // false
+    }
+    pack.add_state_prop(FS_NS, PROP_PATH_SUBFACING, "", sub_spec)
+    pack.add_state_prop(FS_NS, PROP_PATH_LOCKED, "", lock_spec)
+    let h_sub: u64 = content.id_hash(FS_NS, PROP_PATH_SUBFACING)
+    let h_lock: u64 = content.id_hash(FS_NS, PROP_PATH_LOCKED)
+
+    let tab_def: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        title_off: 0u32,
+        title_len: 0u32,
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+        sort_order: 0u16,
+        flags: 0u16,
+    }
+    pack.add_creative_tab_with_icon(
+        FS_NS,
+        FS_TAB_PATH,
+        FS_TAB_TITLE_KEY,
+        tab_def,
+        FS_NS,
+        FS_TAB_ICON_PATH,
+    )
+
+    // Register all 52 blocks + 52 matching block items.
+    let i: u32 = 0u32
+    while i < FS_BLOCK_COUNT {
+        let sp: BlockSpec = block_spec(i)
+        let path: str = block_path(i)
+        pack.add_block(FS_NS, path, def_make_block(sp))
+
+        let snd: content.BlockSound = match sp.kind {
+            .StandardDrawer => content.BlockSound.Wood,
+            .Controller => content.BlockSound.Metal,
+            .ControllerExtension => content.BlockSound.Metal,
+            .ArmoryCabinet => content.BlockSound.Metal,
+            _ => content.BlockSound.Stone,
+        }
+        let _ = pack.set_block_sound(FS_NS, path, snd)
+
+        if sp.twenty_four_way {
+            // `stateKeyFor`: bits 0..2 = facing, bits 3..5 = subfacing, bit 6 = locked.
+            let _ = pack.set_block_state_props(FS_NS, path, [h_sub, h_lock])
+        } else if block_has_locked_prop(sp) {
+            // `stateKeyFor`: bits 0..2 = facing, bit 3 = locked.
+            let _ = pack.set_block_state_props(FS_NS, path, [h_lock])
+        }
+
+        let ex: content.BlockExtras = content.block_extras_default()
+        ex.push_reaction = content.PUSH_IMMOVEABLE
+        let _ = pack.set_block_extras(FS_NS, path, ex)
+
+        let iflags: u32 = if block_is_drawer(sp) || sp.kind == .ArmoryCabinet {
+            content.ITEM_NO_CONTAINER_WHEN_META
+        } else {
+            0u32
+        }
+        let idef: content.ItemDef = def_make_item(64u16, content.ITEM_BLOCK_ITEM, i + 1u32, iflags)
+        pack.add_item_in_tab(FS_NS, path, idef, FS_NS, FS_TAB_PATH)
+        i += 1u32
+    }
+
+    // Register all 17 standalone items (tools + 15 upgrades).
+    let j: u32 = 0u32
+    while j < FS_ITEM_COUNT {
+        let sp: ItemSpec = item_spec(j)
+        let path: str = item_path(j)
+        let cat: u8 = if sp.upgrade == .None { content.ITEM_TOOL } else { content.ITEM_UPGRADE }
+        let iflags: u32 = if j == ITM_LINKING_TOOL {
+            content.ITEM_USE_FIRST
+                | content.ITEM_CONSUME_USE_ON_CLIENT
+                | content.ITEM_CONSUME_USE_CLIENT
+                | content.ITEM_NO_CREATIVE_BREAK
+        } else if j == ITM_CONFIG_TOOL {
+            content.ITEM_USE_FIRST
+                | content.ITEM_CONSUME_USE_ON_CLIENT
+                | content.ITEM_CONSUME_USE_CLIENT
+        } else if upgrade_is_directional(sp.upgrade) {
+            content.ITEM_USE_FIRST | content.ITEM_STACKABLE_META
+        } else if sp.upgrade == .Redstone {
+            content.ITEM_STACKABLE_META
+        } else if sp.glint {
+            content.ITEM_GLINT
+        } else {
+            0u32
+        }
+        let idef: content.ItemDef = def_make_item(sp.max_stack, cat, 0u32, iflags)
+        pack.add_item_in_tab(FS_NS, path, idef, FS_NS, FS_TAB_PATH)
+        j += 1u32
+    }
+}
+
+/// Builds and returns the serialized `MCNT` content pack bytes (for unit tests).
+pub fn build_content_defs() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    content.ContentPackBuilder.finish(move b)
+}

@@ -1,0 +1,955 @@
+namespace functionalstorage
+
+// In-world 3D renderer for Functional Storage (Renderpearl/MRHI only, zero OpenGL):
+// 1. Chunk-baked 3-material framed-block overrides via `Gpu.set_block_materials`
+//    (`MAT_MATCH_TINT_INDEX`: 0 = side, 1 = front_divider, 2 = front).
+// 2. 24-way drawer front item icons via `Gpu.world_item_draw` (`ITEM_DISPLAY_GUI`,
+//    `FLAT_LIGHT | DEPTH_BIAS`), plus bottom-left mini storage upgrades and
+//    bottom-right `void_upgrade` icon.
+// 3. 24-way crisp Minecraft-font item & fluid quantity labels via `Gpu.world_text_draw`.
+// 4. Real upstream `indicator.png` fill-level bars (modes 1, 2, 3) via `Gpu.vfx_draw`.
+// 5. Real animated 3D `FluidDrawer` TOP + FRONT quads using runtime-loaded vanilla
+//    `water_still.png` / `lava_still.png` (`Data.read_data_resource`, never bundled),
+//    `Data.fluid_tint`, procedural creamy 16x16 milk texture, locked-empty 0.3 alpha
+//    ghost preview, and minimum visible sliver for tiny amounts in large tanks.
+// 6. `LinkingTool` 3D controller overlay: white `BEAM_NO_DEPTH` linked-drawer (or
+//    multi-link selection) outlines, green range-box outline, and translucent green
+//    filled range box.
+
+priv const RND_MAX_PNG_BYTES: u64 = 262_144u64
+priv const RND_MAX_LINK_BOXES: u64 = 512u64
+priv const RND_FRONT_DEPTH: f64 = 0.03125f64 // 0.5 / 16 (recessed drawer front face)
+
+/// One framed-block override currently pushed to `Gpu.set_block_materials`.
+@derive(Copy, Eq)
+pub struct AppliedFrame {
+    /// Block coordinate.
+    pub pos: BlockCoord
+    /// Applied `FrameData`.
+    pub frame: FrameData
+}
+
+/// Reusable 24-byte `RibbonVertex` (`pos:f32x3, uv:f32x2, rgba:u8x4`) batch.
+pub struct VfxBatch {
+    /// Packed 24-byte vertices.
+    pub verts: std.bytes.Bytes
+    /// Triangle indices.
+    pub indices: Vec<u32>
+    /// Current vertex count.
+    pub vcount: u32
+}
+
+/// Creates an empty `VfxBatch`.
+pub fn VfxBatch.new() -> VfxBatch {
+    VfxBatch {
+        verts: std.bytes.Bytes.new(),
+        indices: Vec.new<u32>(),
+        vcount: 0u32,
+    }
+}
+
+/// Clears a `VfxBatch` for reuse without dropping capacity.
+pub fn VfxBatch.clear(mut b: VfxBatch) {
+    b.verts.clear()
+    b.indices.clear()
+    b.vcount = 0u32
+}
+
+priv fn vfx_push_v(mut b: VfxBatch, p: [f64; 3], cam: marrow.CameraPose, u: f32, v: f32, r: u8, g: u8, bl: u8, a: u8) {
+    let tmp: [u8; 20] = [0u8; 20]
+    wire.put_f32_le(mut tmp, 0u64, (p[0u64] - cam.x).to_f32())
+    wire.put_f32_le(mut tmp, 4u64, (p[1u64] - cam.y).to_f32())
+    wire.put_f32_le(mut tmp, 8u64, (p[2u64] - cam.z).to_f32())
+    wire.put_f32_le(mut tmp, 12u64, u)
+    wire.put_f32_le(mut tmp, 16u64, v)
+    b.verts.push_bytes(tmp)
+    b.verts.push_byte(r)
+    b.verts.push_byte(g)
+    b.verts.push_byte(bl)
+    b.verts.push_byte(a)
+    b.vcount += 1u32
+}
+
+/// Appends one textured, vertex-colored quad `(p0, p1, p2, p3)` to `b`.
+pub fn VfxBatch.push_quad(
+    mut b: VfxBatch,
+    cam: marrow.CameraPose,
+    p0: [f64; 3], uv0: (f32, f32),
+    p1: [f64; 3], uv1: (f32, f32),
+    p2: [f64; 3], uv2: (f32, f32),
+    p3: [f64; 3], uv3: (f32, f32),
+    r: u8, g: u8, bl: u8, a: u8,
+) {
+    if b.vcount > 16_000u32 { return }
+    let base: u32 = b.vcount
+    vfx_push_v(mut b, p0, cam, uv0.0, uv0.1, r, g, bl, a)
+    vfx_push_v(mut b, p1, cam, uv1.0, uv1.1, r, g, bl, a)
+    vfx_push_v(mut b, p2, cam, uv2.0, uv2.1, r, g, bl, a)
+    vfx_push_v(mut b, p3, cam, uv3.0, uv3.1, r, g, bl, a)
+    b.indices.push(base)
+    b.indices.push(base + 1u32)
+    b.indices.push(base + 2u32)
+    b.indices.push(base)
+    b.indices.push(base + 2u32)
+    b.indices.push(base + 3u32)
+}
+
+/// Reusable GPU texture and per-frame batch cache for Functional Storage.
+pub struct FsRenderCache {
+    /// Uploaded `functionalstorage:block/indicator` texture ID.
+    pub tex_indicator: u32
+    /// Uploaded vanilla `water_still.png` strip texture ID.
+    pub tex_water: u32
+    /// Number of 16x16 vertical frames in `tex_water`.
+    pub water_frames: u32
+    /// Uploaded vanilla `lava_still.png` strip texture ID.
+    pub tex_lava: u32
+    /// Number of 16x16 vertical frames in `tex_lava`.
+    pub lava_frames: u32
+    /// Uploaded clean-room 16x16 creamy milk texture ID.
+    pub tex_milk: u32
+    /// Uploaded 1x1 opaque white texture ID (controller range box & generic fluid).
+    pub tex_white: u32
+    /// Bitmask of texture slots already attempted (`1`=ind, `2`=water, `4`=lava, `8`=milk, `16`=white).
+    pub attempted: u32
+    /// Scratch `WorldItemInstance` batch.
+    pub world_items: Vec<marrow.WorldItemInstance>
+    /// Scratch `WorldTextBuilder`.
+    pub world_text: marrow.WorldTextBuilder
+    /// Scratch wireframe line batch.
+    pub lines: Vec<marrow.BeamSegment>
+    /// Scratch VFX batch for indicator bars.
+    pub vfx_ind: VfxBatch
+    /// Scratch VFX batch for water quads.
+    pub vfx_water: VfxBatch
+    /// Scratch VFX batch for lava quads.
+    pub vfx_lava: VfxBatch
+    /// Scratch VFX batch for milk quads.
+    pub vfx_milk: VfxBatch
+    /// Scratch VFX batch for white/generic-tinted translucent quads.
+    pub vfx_white: VfxBatch
+    /// Currently applied framed-block overrides.
+    pub applied_frames: Vec<AppliedFrame>
+    /// Remote S2C-synced framed-block overrides (dedicated-server clients).
+    pub remote_frames: Vec<(BlockCoord, FrameData)>
+    /// Last `world.revision` synced to `Gpu.set_block_materials`.
+    pub last_frame_rev: u64
+    /// True when `remote_frames` changed since last sync.
+    pub remote_frames_dirty: bool
+    /// Cached last camera pose for crosshair fluid-drawer HUD hint.
+    pub last_cam: marrow.CameraPose
+    /// True once `last_cam` has been populated.
+    pub has_cam: bool
+}
+
+/// Creates an empty `FsRenderCache`.
+pub fn FsRenderCache.new() -> FsRenderCache {
+    FsRenderCache {
+        tex_indicator: 0u32,
+        tex_water: 0u32,
+        water_frames: 1u32,
+        tex_lava: 0u32,
+        lava_frames: 1u32,
+        tex_milk: 0u32,
+        tex_white: 0u32,
+        attempted: 0u32,
+        world_items: Vec.new<marrow.WorldItemInstance>(),
+        world_text: marrow.WorldTextBuilder.new(),
+        lines: Vec.new<marrow.BeamSegment>(),
+        vfx_ind: VfxBatch.new(),
+        vfx_water: VfxBatch.new(),
+        vfx_lava: VfxBatch.new(),
+        vfx_milk: VfxBatch.new(),
+        vfx_white: VfxBatch.new(),
+        applied_frames: Vec.new<AppliedFrame>(),
+        remote_frames: Vec.new<(BlockCoord, FrameData)>(),
+        last_frame_rev: std.u64.MAX,
+        remote_frames_dirty: false,
+        last_cam: marrow.camera_pose_empty(),
+        has_cam: false,
+    }
+}
+
+/// Marks framed-block overrides dirty for re-application on the next render frame.
+pub fn FsRenderCache.invalidate_frames(mut rc: FsRenderCache) {
+    rc.applied_frames.clear()
+    rc.remote_frames.clear()
+    rc.last_frame_rev = std.u64.MAX
+    rc.remote_frames_dirty = true
+}
+
+/// Records an S2C-synced `FrameData` override.
+pub fn FsRenderCache.set_remote_frame(mut rc: FsRenderCache, pos: BlockCoord, frame: FrameData) {
+    let i: u64 = 0u64
+    while i < rc.remote_frames.len() {
+        if rc.remote_frames[i].0 == pos {
+            if frame.is_empty() {
+                let last: u64 = rc.remote_frames.len() - 1u64
+                if i != last { rc.remote_frames[i] = rc.remote_frames[last] }
+                let _ = try { rc.remote_frames.pop()? } catch { NotFound { .. } => (pos, frame) }
+            } else {
+                rc.remote_frames[i] = (pos, frame)
+            }
+            rc.remote_frames_dirty = true
+            return
+        }
+        i += 1u64
+    }
+    if !frame.is_empty() && rc.remote_frames.len() < 16_384u64 {
+        rc.remote_frames.push((pos, frame))
+        rc.remote_frames_dirty = true
+    }
+}
+
+/// Destroys all uploaded GPU textures and clears framed-block overrides.
+pub fn FsRenderCache.destroy(mut rc: FsRenderCache) needs { marrow.Gpu } {
+    if rc.tex_indicator != 0u32 { let _ = marrow.Gpu.tex_destroy(rc.tex_indicator); rc.tex_indicator = 0u32 }
+    if rc.tex_water != 0u32 { let _ = marrow.Gpu.tex_destroy(rc.tex_water); rc.tex_water = 0u32 }
+    if rc.tex_lava != 0u32 { let _ = marrow.Gpu.tex_destroy(rc.tex_lava); rc.tex_lava = 0u32 }
+    if rc.tex_milk != 0u32 { let _ = marrow.Gpu.tex_destroy(rc.tex_milk); rc.tex_milk = 0u32 }
+    if rc.tex_white != 0u32 { let _ = marrow.Gpu.tex_destroy(rc.tex_white); rc.tex_white = 0u32 }
+    rc.attempted = 0u32
+    rc.world_items.clear()
+    rc.world_text.clear()
+    rc.lines.clear()
+    rc.vfx_ind.clear()
+    rc.vfx_water.clear()
+    rc.vfx_lava.clear()
+    rc.vfx_milk.clear()
+    rc.vfx_white.clear()
+    let _ = marrow.Gpu.clear_block_mimics()
+    rc.applied_frames.clear()
+    rc.remote_frames.clear()
+    rc.last_frame_rev = std.u64.MAX
+}
+
+priv fn rnd_upload_png(raw: [u8]) -> (u32, u32) needs { marrow.Gpu } {
+    let img = try { image.decode_png_rgba8(raw)? } catch { std.Malformed { .. } => return (0u32, 1u32) }
+    if img.width == 0u32 || img.height == 0u32 || img.width > 1024u32 || img.height > 2048u32 {
+        return (0u32, 1u32)
+    }
+    if img.pixels.len() != img.width.to_u64() * img.height.to_u64() * 4u64 {
+        return (0u32, 1u32)
+    }
+    let tid: u32 = marrow.Gpu.texture_upload_rgba8(img.width, img.height, img.pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+    let frames: u32 = if img.height >= img.width && img.height % img.width == 0u32 { img.height / img.width } else { 1u32 }
+    (tid, if frames == 0u32 { 1u32 } else { frames })
+}
+
+priv fn rnd_read_mod_asset(path: str) -> Option<Vec<u8>> needs { marrow.Assets } {
+    let ph: u64 = content.id_hash_full(path)
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Assets.read_asset(ph, mut empty)
+    if total <= 0i64 || total.to_u64() > RND_MAX_PNG_BYTES { return .None }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total.to_u64())
+    let k: u64 = 0u64
+    while k < total.to_u64() { buf.push(0u8); k += 1u64 }
+    let got: i64 = marrow.Assets.read_asset(ph, mut buf.view_of_mut())
+    if got != total { return .None }
+    .Some(buf)
+}
+
+priv fn rnd_read_client_res(id: str) -> Option<Vec<u8>> needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, 0u32, mut empty)
+    if total <= 0i64 || total.to_u64() > RND_MAX_PNG_BYTES { return .None }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total.to_u64())
+    let k: u64 = 0u64
+    while k < total.to_u64() { buf.push(0u8); k += 1u64 }
+    let got: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, 0u32, mut buf.view_of_mut())
+    if got != total { return .None }
+    .Some(buf)
+}
+
+priv fn rnd_ensure_white(mut rc: FsRenderCache) -> u32 needs { marrow.Gpu } {
+    if (rc.attempted & 16u32) != 0u32 { return rc.tex_white }
+    rc.attempted = rc.attempted | 16u32
+    let px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    rc.tex_white = marrow.Gpu.texture_upload_rgba8(1u32, 1u32, px, marrow.TEX_FLAG_NEAREST)
+    rc.tex_white
+}
+
+priv fn rnd_ensure_indicator(mut rc: FsRenderCache) -> u32 needs { marrow.Assets, marrow.Data, marrow.Gpu } {
+    if (rc.attempted & 1u32) != 0u32 { return rc.tex_indicator }
+    rc.attempted = rc.attempted | 1u32
+    if rnd_read_mod_asset("assets/functionalstorage/textures/block/indicator.png") is .Some(raw) {
+        let (tid, _f): (u32, u32) = rnd_upload_png(raw.view_of())
+        rc.tex_indicator = tid
+    }
+    if rc.tex_indicator == 0u32 {
+        if rnd_read_client_res("functionalstorage:textures/block/indicator.png") is .Some(raw) {
+            let (tid, _f): (u32, u32) = rnd_upload_png(raw.view_of())
+            rc.tex_indicator = tid
+        }
+    }
+    rc.tex_indicator
+}
+
+priv fn rnd_ensure_water(mut rc: FsRenderCache) -> u32 needs { marrow.Data, marrow.Gpu } {
+    if (rc.attempted & 2u32) != 0u32 { return rc.tex_water }
+    rc.attempted = rc.attempted | 2u32
+    if rnd_read_client_res("minecraft:textures/block/water_still.png") is .Some(raw) {
+        let (tid, fr): (u32, u32) = rnd_upload_png(raw.view_of())
+        rc.tex_water = tid
+        rc.water_frames = fr
+    }
+    rc.tex_water
+}
+
+priv fn rnd_ensure_lava(mut rc: FsRenderCache) -> u32 needs { marrow.Data, marrow.Gpu } {
+    if (rc.attempted & 4u32) != 0u32 { return rc.tex_lava }
+    rc.attempted = rc.attempted | 4u32
+    if rnd_read_client_res("minecraft:textures/block/lava_still.png") is .Some(raw) {
+        let (tid, fr): (u32, u32) = rnd_upload_png(raw.view_of())
+        rc.tex_lava = tid
+        rc.lava_frames = fr
+    }
+    rc.tex_lava
+}
+
+priv fn rnd_ensure_milk(mut rc: FsRenderCache) -> u32 needs { marrow.Gpu } {
+    if (rc.attempted & 8u32) != 0u32 { return rc.tex_milk }
+    rc.attempted = rc.attempted | 8u32
+    // Clean-room 16x16 subtle creamy-white pixel-art still milk texture.
+    let px: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let x: u32 = 0u32
+        while x < 16u32 {
+            let ripple: bool = ((x + y * 3u32) % 7u32 == 0u32) || ((x * 2u32 + y) % 11u32 == 0u32)
+            let shade: bool = ((x + y) % 9u32 == 4u32)
+            if ripple {
+                px.push(255u8); px.push(254u8); px.push(250u8); px.push(255u8)
+            } else if shade {
+                px.push(232u8); px.push(229u8); px.push(220u8); px.push(255u8)
+            } else {
+                px.push(245u8); px.push(243u8); px.push(236u8); px.push(255u8)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    rc.tex_milk = marrow.Gpu.texture_upload_rgba8(16u32, 16u32, px.view_of(), marrow.TEX_FLAG_NEAREST)
+    rc.tex_milk
+}
+
+priv fn rnd_mat_slot(tint_idx: u8, mat_hash: u64) -> marrow.BlockMaterialSlot needs { marrow.WorldRead } {
+    let sid: u32 = marrow.WorldRead.item_to_block(mat_hash) ?? 0u32
+    marrow.BlockMaterialSlot {
+        target_sprite_hash: 0u64,
+        material_hash: mat_hash,
+        material_state_id: sid,
+        match_kind: marrow.MAT_MATCH_TINT_INDEX,
+        match_arg: tint_idx,
+        source_face: marrow.MAT_FACE_AUTO,
+        pad: 0u8,
+    }
+}
+
+priv fn rnd_sync_frames(mut rc: FsRenderCache, w: FsWorld) needs { marrow.Gpu, marrow.WorldRead } {
+    if rc.last_frame_rev == w.revision && !rc.remote_frames_dirty { return }
+    let want: Vec<(BlockCoord, FrameData)> = Vec.new<(BlockCoord, FrameData)>()
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        if !w.nodes[i].frame.is_empty() {
+            want.push((w.nodes[i].pos, w.nodes[i].frame))
+        }
+        i += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < rc.remote_frames.len() {
+        let (rp, rf): (BlockCoord, FrameData) = rc.remote_frames[ri]
+        let dup: bool = false
+        let k: u64 = 0u64
+        while k < want.len() { if want[k].0 == rp { dup = true; break }; k += 1u64 }
+        if !dup && !rf.is_empty() { want.push((rp, rf)) }
+        ri += 1u64
+    }
+    // Clear removed overrides.
+    let ai: u64 = 0u64
+    while ai < rc.applied_frames.len() {
+        let ap: BlockCoord = rc.applied_frames[ai].pos
+        let still: bool = false
+        let k: u64 = 0u64
+        while k < want.len() { if want[k].0 == ap { still = true; break }; k += 1u64 }
+        if !still {
+            let _ = marrow.Gpu.set_block_materials(ap.dim, ap.x, ap.y, ap.z, [], 0u32)
+        }
+        ai += 1u64
+    }
+    // Push new/changed overrides.
+    let next_applied: Vec<AppliedFrame> = Vec.with_capacity<AppliedFrame>(want.len())
+    let wi: u64 = 0u64
+    while wi < want.len() {
+        let (wp, wf): (BlockCoord, FrameData) = want[wi]
+        let same: bool = false
+        let k: u64 = 0u64
+        while k < rc.applied_frames.len() {
+            if rc.applied_frames[k].pos == wp && rc.applied_frames[k].frame == wf {
+                same = true
+                break
+            }
+            k += 1u64
+        }
+        if !same {
+            let slots: [marrow.BlockMaterialSlot; 3] = [
+                rnd_mat_slot(0u8, wf.side_hash),
+                rnd_mat_slot(1u8, wf.effective_divider()),
+                rnd_mat_slot(2u8, wf.effective_front()),
+            ]
+            let _ = marrow.Gpu.set_block_materials(wp.dim, wp.x, wp.y, wp.z, slots, marrow.BLOCK_MAT_FLAG_ALLOW_TRANSLUCENT)
+        }
+        next_applied.push(AppliedFrame { pos: wp, frame: wf })
+        wi += 1u64
+    }
+    rc.applied_frames = move next_applied
+    rc.last_frame_rev = w.revision
+    rc.remote_frames_dirty = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rnd_light_mul(bl: u8, sl: u8) -> f32 {
+    let m: u8 = if bl > sl { bl } else { sl }
+    let c: f32 = if m > 15u8 { 15.0f32 } else { m.to_f32() }
+    0.20f32 + 0.80f32 * (c / 15.0f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rnd_mul_ch(ch: u32, mul: f32) -> u8 {
+    let v: f32 = (ch & 0xFFu32).to_f32() * mul
+    if v <= 0.0f32 { 0u8 } else if v >= 255.0f32 { 255u8 } else { v.to_u8() }
+}
+
+priv fn rnd_push_indicator(
+    mut b: VfxBatch,
+    cam: marrow.CameraPose,
+    pos: BlockCoord,
+    basis: FaceBasis,
+    cu: f64,
+    cv: f64,
+    w: f64,
+    h: f64,
+    depth: f64,
+    progress_in: f64,
+    mode: u8,
+    lm: f32,
+) {
+    if mode == 0u8 { return }
+    let prog: f64 = if progress_in < 0.0f64 { 0.0f64 } else if progress_in > 1.0f64 { 1.0f64 } else { progress_in }
+    let u0: f64 = cu - w * 0.5f64
+    let u1: f64 = cu + w * 0.5f64
+    let v0: f64 = cv - h * 0.5f64
+    let v1: f64 = cv + h * 0.5f64
+    let c: u8 = rnd_mul_ch(255u32, lm)
+    if mode != 3u8 {
+        let p0: [f64; 3] = local_to_world(pos, basis, u0, v0, depth)
+        let p1: [f64; 3] = local_to_world(pos, basis, u1, v0, depth)
+        let p2: [f64; 3] = local_to_world(pos, basis, u1, v1, depth)
+        let p3: [f64; 3] = local_to_world(pos, basis, u0, v1, depth)
+        b.push_quad(cam, p0, (0.0f32, 0.125f32), p1, (0.5f32, 0.125f32), p2, (0.5f32, 0.0f32), p3, (0.0f32, 0.0f32), c, c, c, 255u8)
+    }
+    if (mode == 1u8 && prog > 0.001f64) || prog >= 1.0f64 {
+        let uf: f64 = u0 + w * prog
+        let tu: f32 = (0.5f64 * prog).to_f32()
+        let df: f64 = depth - 0.0015f64
+        let p0: [f64; 3] = local_to_world(pos, basis, u0, v0, df)
+        let p1: [f64; 3] = local_to_world(pos, basis, uf, v0, df)
+        let p2: [f64; 3] = local_to_world(pos, basis, uf, v1, df)
+        let p3: [f64; 3] = local_to_world(pos, basis, u0, v1, df)
+        b.push_quad(cam, p0, (0.0f32, 0.625f32), p1, (tu, 0.625f32), p2, (tu, 0.5f32), p3, (0.0f32, 0.5f32), c, c, c, 255u8)
+    }
+}
+
+priv fn rnd_push_item_slot(
+    mut rc: FsRenderCache,
+    cam: marrow.CameraPose,
+    pos: BlockCoord,
+    basis: FaceBasis,
+    quat: [f32; 4],
+    cu: f64,
+    cv: f64,
+    icon_sz: f32,
+    text_v: f64,
+    text_scale: f32,
+    ind_v: f64,
+    ind_w: f64,
+    ind_h: f64,
+    item_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    cap: i64,
+    opts: DrawerOptions,
+    bl: u8,
+    sl: u8,
+) {
+    if item_hash == 0u64 { return }
+    let lm: f32 = rnd_light_mul(bl, sl)
+    let prog: f64 = if cap > 0i64 { amount.to_f64() / cap.to_f64() } else { 0.0f64 }
+    rnd_push_indicator(mut rc.vfx_ind, cam, pos, basis, cu, ind_v, ind_w, ind_h, RND_FRONT_DEPTH - 0.002f64, prog, opts.indicator, lm)
+
+    if opts.show_render && rc.world_items.len() < marrow.WORLD_ITEM_MAX_PER_FRAME.to_u64() {
+        let ip: [f64; 3] = local_to_world(pos, basis, cu, cv, RND_FRONT_DEPTH - 0.006f64)
+        rc.world_items.push(marrow.WorldItemInstance {
+            item_hash: item_hash,
+            meta_id: meta_id,
+            display_ctx: marrow.ITEM_DISPLAY_GUI,
+            space: marrow.WORLD_ITEM_SPACE_WORLD,
+            block_light: bl,
+            sky_light: sl,
+            pos: ip,
+            quat: quat,
+            scale: [icon_sz, icon_sz, 0.004f32],
+            flags: marrow.WORLD_ITEM_FLAG_FLAT_LIGHT | marrow.WORLD_ITEM_FLAG_DEPTH_BIAS,
+            pad: 0u16,
+        })
+    }
+    if opts.show_numbers {
+        let txt: str = format_big_number(amount)
+        let tv: f64 = if opts.indicator != 0u8 { text_v + ind_h * 0.65f64 } else { text_v }
+        let tp: [f64; 3] = local_to_world(pos, basis, cu, tv, RND_FRONT_DEPTH - 0.011f64)
+        let tflags: u16 = marrow.WORLD_TEXT_ALIGN_CENTER
+            | marrow.WORLD_TEXT_FLAG_VCENTER
+            | marrow.WORLD_TEXT_FLAG_POLYGON_OFFSET
+            | marrow.WORLD_TEXT_FLAG_SHADOW
+        let _ = rc.world_text.push(txt, tp, quat, text_scale, 0xFFFF_FFFFu32, tflags, bl, sl)
+    }
+}
+
+priv fn rnd_push_upgrades(
+    mut rc: FsRenderCache,
+    d: DrawerNode,
+    is_void: bool,
+    basis: FaceBasis,
+    quat: [f32; 4],
+    ids: IdCatalog,
+    bl: u8,
+    sl: u8,
+) {
+    let sp: BlockSpec = block_spec(d.block_idx)
+    let sz: f32 = 0.0625f32
+    if d.options.show_upgrades {
+        let placed: u64 = 0u64
+        let i: u64 = 0u64
+        while i < sp.storage_upgrade_slots.to_u64() {
+            let k: UpgradeKind = d.storage_upgrades[i].kind
+            if upgrade_item_idx(k) is .Some(ii) {
+                if rc.world_items.len() < marrow.WORLD_ITEM_MAX_PER_FRAME.to_u64() {
+                    let u: f64 = 0.032f64 + placed.to_f64() * 0.0625f64
+                    let p: [f64; 3] = local_to_world(d.pos, basis, u, 0.032f64, -0.002f64)
+                    rc.world_items.push(marrow.WorldItemInstance {
+                        item_hash: ids.item_hash(ii),
+                        meta_id: 0u32,
+                        display_ctx: marrow.ITEM_DISPLAY_GUI,
+                        space: marrow.WORLD_ITEM_SPACE_WORLD,
+                        block_light: bl,
+                        sky_light: sl,
+                        pos: p,
+                        quat: quat,
+                        scale: [sz, sz, 0.002f32],
+                        flags: marrow.WORLD_ITEM_FLAG_FLAT_LIGHT | marrow.WORLD_ITEM_FLAG_DEPTH_BIAS,
+                        pad: 0u16,
+                    })
+                    placed += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+    if is_void && rc.world_items.len() < marrow.WORLD_ITEM_MAX_PER_FRAME.to_u64() {
+        let p: [f64; 3] = local_to_world(d.pos, basis, 0.968f64, 0.032f64, -0.002f64)
+        rc.world_items.push(marrow.WorldItemInstance {
+            item_hash: ids.item_hash(ITM_VOID_UPGRADE),
+            meta_id: 0u32,
+            display_ctx: marrow.ITEM_DISPLAY_GUI,
+            space: marrow.WORLD_ITEM_SPACE_WORLD,
+            block_light: bl,
+            sky_light: sl,
+            pos: p,
+            quat: quat,
+            scale: [sz, sz, 0.002f32],
+            flags: marrow.WORLD_ITEM_FLAG_FLAT_LIGHT | marrow.WORLD_ITEM_FLAG_DEPTH_BIAS,
+            pad: 0u16,
+        })
+    }
+}
+
+priv fn rnd_push_fluid_tank(
+    mut rc: FsRenderCache,
+    cam: marrow.CameraPose,
+    pos: BlockCoord,
+    basis: FaceBasis,
+    quat: [f32; 4],
+    u0: f64, u1: f64,
+    v_bot: f64, v_span: f64,
+    text_u: f64, text_v: f64,
+    ind_w: f64,
+    tank: FluidTank,
+    locked: bool,
+    creative: bool,
+    cap: i64,
+    opts: DrawerOptions,
+    ids: IdCatalog,
+    bl: u8, sl: u8,
+    client_tick: u64,
+) needs { marrow.Data, marrow.Gpu } {
+    let fh: u64 = if tank.fluid_hash != 0u64 { tank.fluid_hash } else if locked { tank.filter_hash } else { 0u64 }
+    if fh == 0u64 { return }
+    let disp_amt: i64 = if tank.fluid_hash == 0u64 { 0i64 } else if creative { FS_I32_MAX } else { tank.amount }
+    let raw_fill: f64 = if cap > 0i64 { disp_amt.to_f64() / cap.to_f64() } else { 0.0f64 }
+    let fill: f64 = if disp_amt == 0i64 {
+        0.08f64
+    } else if raw_fill < 0.05f64 {
+        0.05f64
+    } else if raw_fill > 1.0f64 {
+        1.0f64
+    } else {
+        raw_fill
+    }
+    let is_lava: bool = fh == ids.fluid_lava
+    let is_water: bool = fh == ids.fluid_water
+    let is_milk: bool = fh == ids.fluid_milk || fh == content.id_hash_full("minecraft:milk") || fh == content.id_hash_full("c:milk")
+    let lm: f32 = if is_lava { 1.0f32 } else { rnd_light_mul(bl, sl) }
+
+    if opts.show_render {
+        let tint_rgb: u32 = if is_lava {
+            0xFFFFFFu32
+        } else if is_milk {
+            0xFFFFFFu32
+        } else {
+            marrow.Data.fluid_tint(fh) ?? (if is_water { 0x3F76E4u32 } else { 0x66AACCu32 })
+        }
+        let cr: u8 = rnd_mul_ch(tint_rgb >> 16u32, lm)
+        let cg: u8 = rnd_mul_ch(tint_rgb >> 8u32, lm)
+        let cb: u8 = rnd_mul_ch(tint_rgb, lm)
+        let ca: u8 = if disp_amt == 0i64 { 77u8 } else if is_water { 225u8 } else { 255u8 }
+
+        let v1: f64 = v_bot + v_span * fill
+        let d_front: f64 = 1.05f64 / 16.0f64
+        let d_back: f64 = 14.4f64 / 16.0f64
+
+        // Compute animated frame UV slice [fv0, fv1].
+        let frames: u32 = if is_water {
+            let _ = rnd_ensure_water(mut rc)
+            rc.water_frames
+        } else if is_lava {
+            let _ = rnd_ensure_lava(mut rc)
+            rc.lava_frames
+        } else {
+            1u32
+        }
+        let step: u64 = if is_lava { 3u64 } else { 2u64 }
+        let fi: u32 = ((client_tick / step) % frames.to_u64()).to_u32()
+        let fh_uv: f32 = 1.0f32 / frames.to_f32()
+        let fbase: f32 = fi.to_f32() * fh_uv
+        let tu0: f32 = u0.to_f32()
+        let tu1: f32 = u1.to_f32()
+        let tv_f0: f32 = fbase + (1.0f32 - v1.to_f32()) * fh_uv
+        let tv_f1: f32 = fbase + (1.0f32 - v_bot.to_f32()) * fh_uv
+        let tv_t0: f32 = fbase + d_front.to_f32() * fh_uv
+        let tv_t1: f32 = fbase + d_back.to_f32() * fh_uv
+
+        let fp0: [f64; 3] = local_to_world(pos, basis, u0, v_bot, d_front)
+        let fp1: [f64; 3] = local_to_world(pos, basis, u1, v_bot, d_front)
+        let fp2: [f64; 3] = local_to_world(pos, basis, u1, v1, d_front)
+        let fp3: [f64; 3] = local_to_world(pos, basis, u0, v1, d_front)
+
+        let tp0: [f64; 3] = local_to_world(pos, basis, u0, v1, d_front)
+        let tp1: [f64; 3] = local_to_world(pos, basis, u1, v1, d_front)
+        let tp2: [f64; 3] = local_to_world(pos, basis, u1, v1, d_back)
+        let tp3: [f64; 3] = local_to_world(pos, basis, u0, v1, d_back)
+
+        if is_water && rc.tex_water != 0u32 {
+            rc.vfx_water.push_quad(cam, fp0, (tu0, tv_f1), fp1, (tu1, tv_f1), fp2, (tu1, tv_f0), fp3, (tu0, tv_f0), cr, cg, cb, ca)
+            rc.vfx_water.push_quad(cam, tp0, (tu0, tv_t0), tp1, (tu1, tv_t0), tp2, (tu1, tv_t1), tp3, (tu0, tv_t1), cr, cg, cb, ca)
+        } else if is_lava && rc.tex_lava != 0u32 {
+            rc.vfx_lava.push_quad(cam, fp0, (tu0, tv_f1), fp1, (tu1, tv_f1), fp2, (tu1, tv_f0), fp3, (tu0, tv_f0), cr, cg, cb, ca)
+            rc.vfx_lava.push_quad(cam, tp0, (tu0, tv_t0), tp1, (tu1, tv_t0), tp2, (tu1, tv_t1), tp3, (tu0, tv_t1), cr, cg, cb, ca)
+        } else if is_milk {
+            let _ = rnd_ensure_milk(mut rc)
+            rc.vfx_milk.push_quad(cam, fp0, (tu0, 1.0f32), fp1, (tu1, 1.0f32), fp2, (tu1, 0.0f32), fp3, (tu0, 0.0f32), cr, cg, cb, ca)
+            rc.vfx_milk.push_quad(cam, tp0, (tu0, 0.0f32), tp1, (tu1, 0.0f32), tp2, (tu1, 1.0f32), tp3, (tu0, 1.0f32), cr, cg, cb, ca)
+        } else {
+            let _ = rnd_ensure_white(mut rc)
+            let fr: u8 = if is_lava { 240u8 } else { cr }
+            let fg: u8 = if is_lava { 110u8 } else { cg }
+            let fb: u8 = if is_lava { 20u8 } else { cb }
+            rc.vfx_white.push_quad(cam, fp0, (0.0f32, 1.0f32), fp1, (1.0f32, 1.0f32), fp2, (1.0f32, 0.0f32), fp3, (0.0f32, 0.0f32), fr, fg, fb, ca)
+            rc.vfx_white.push_quad(cam, tp0, (0.0f32, 0.0f32), tp1, (1.0f32, 0.0f32), tp2, (1.0f32, 1.0f32), tp3, (0.0f32, 1.0f32), fr, fg, fb, ca)
+        }
+    }
+
+    rnd_push_indicator(mut rc.vfx_ind, cam, pos, basis, text_u, text_v - 0.02f64, ind_w, 0.045f64, 0.027f64, raw_fill, opts.indicator, lm)
+
+    if opts.show_numbers {
+        let txt: str = format_fluid_big_number(disp_amt)
+        let tp: [f64; 3] = local_to_world(pos, basis, text_u, text_v, 0.022f64)
+        let tflags: u16 = marrow.WORLD_TEXT_ALIGN_CENTER
+            | marrow.WORLD_TEXT_FLAG_VCENTER
+            | marrow.WORLD_TEXT_FLAG_POLYGON_OFFSET
+            | marrow.WORLD_TEXT_FLAG_SHADOW
+            | (if is_lava { marrow.WORLD_TEXT_FLAG_FULLBRIGHT } else { 0u16 })
+        let _ = rc.world_text.push(txt, tp, quat, 0.007f32, 0xFFFF_FFFFu32, tflags, if is_lava { 15u8 } else { bl }, sl)
+    }
+}
+
+priv fn rnd_push_seg(
+    mut out: Vec<marrow.BeamSegment>,
+    cam: marrow.CameraPose,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    rgba: u32,
+    width_px: f32,
+    flags: u16,
+) {
+    let c_le: u32 = marrow.pack_rgba_le(rgba)
+    out.push(marrow.BeamSegment {
+        rel_start: [(x0 - cam.x).to_f32(), (y0 - cam.y).to_f32(), (z0 - cam.z).to_f32()],
+        width: width_px,
+        rel_end: [(x1 - cam.x).to_f32(), (y1 - cam.y).to_f32(), (z1 - cam.z).to_f32()],
+        glow_or_dash: 0.0f32,
+        rgba_start: c_le,
+        rgba_end: c_le,
+        uv_flags: [flags | marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    })
+}
+
+/// Appends the 12 edges of an axis-aligned world-space box to `out`.
+pub fn push_wire_box(
+    mut out: Vec<marrow.BeamSegment>,
+    cam: marrow.CameraPose,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    rgba: u32,
+    width_px: f32,
+    no_depth: bool,
+) {
+    let fl: u16 = if no_depth { marrow.BEAM_PIXEL_WIDTH | marrow.BEAM_NO_DEPTH } else { marrow.BEAM_PIXEL_WIDTH }
+    rnd_push_seg(mut out, cam, x0, y0, z0, x1, y0, z0, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x1, y0, z0, x1, y0, z1, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x1, y0, z1, x0, y0, z1, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x0, y0, z1, x0, y0, z0, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x0, y1, z0, x1, y1, z0, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x1, y1, z0, x1, y1, z1, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x1, y1, z1, x0, y1, z1, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x0, y1, z1, x0, y1, z0, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x0, y0, z0, x0, y1, z0, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x1, y0, z0, x1, y1, z0, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x1, y0, z1, x1, y1, z1, rgba, width_px, fl)
+    rnd_push_seg(mut out, cam, x0, y0, z1, x0, y1, z1, rgba, width_px, fl)
+}
+
+priv fn rnd_push_filled_box(
+    mut b: VfxBatch,
+    cam: marrow.CameraPose,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    r: u8, g: u8, bl: u8, a: u8,
+) {
+    let z: (f32, f32) = (0.0f32, 0.0f32)
+    b.push_quad(cam, [x0, y0, z0], z, [x0, y1, z0], z, [x1, y1, z0], z, [x1, y0, z0], z, r, g, bl, a)
+    b.push_quad(cam, [x1, y0, z1], z, [x1, y1, z1], z, [x0, y1, z1], z, [x0, y0, z1], z, r, g, bl, a)
+    b.push_quad(cam, [x0, y0, z1], z, [x0, y1, z1], z, [x0, y1, z0], z, [x0, y0, z0], z, r, g, bl, a)
+    b.push_quad(cam, [x1, y0, z0], z, [x1, y1, z0], z, [x1, y1, z1], z, [x1, y0, z1], z, r, g, bl, a)
+    b.push_quad(cam, [x0, y1, z0], z, [x0, y1, z1], z, [x1, y1, z1], z, [x1, y1, z0], z, r, g, bl, a)
+    b.push_quad(cam, [x0, y0, z1], z, [x0, y0, z0], z, [x1, y0, z0], z, [x1, y0, z1], z, r, g, bl, a)
+}
+
+/// Computes a unit forward look vector from Minecraft `(yaw, pitch)` degrees.
+@budget(max_heap_allocs: 0)
+pub fn look_dir_from_angles(yaw_deg: f32, pitch_deg: f32) -> marrow.Vec3d {
+    let d2r: f64 = 0.017453292519943295f64
+    let yr: f64 = yaw_deg.to_f64() * d2r
+    let pr: f64 = pitch_deg.to_f64() * d2r
+    let cp: f64 = std.f64.cos(pr)
+    marrow.Vec3d {
+        x: 0.0f64 - std.f64.sin(yr) * cp,
+        y: 0.0f64 - std.f64.sin(pr),
+        z: std.f64.cos(yr) * cp,
+    }
+}
+
+/// Renders all visible Functional Storage drawers, fluids, framed overrides,
+/// and the active `LinkingTool` controller overlay for the current frame.
+pub fn render_world_frame(
+    mut rc: FsRenderCache,
+    w: FsWorld,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    cfg: FsConfig,
+    held_link: Option<LinkingToolData>,
+    client_tick: u64,
+) -> u32 needs { marrow.Gpu, marrow.WorldRead, marrow.Assets, marrow.Data } {
+    rnd_sync_frames(mut rc, w)
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    rc.last_cam = cam
+    rc.has_cam = true
+
+    rc.world_items.clear()
+    rc.world_text.clear()
+    rc.lines.clear()
+    rc.vfx_ind.clear()
+    rc.vfx_water.clear()
+    rc.vfx_lava.clear()
+    rc.vfx_milk.clear()
+    rc.vfx_white.clear()
+
+    let max_d: f64 = cfg.drawer_render_range.to_f64()
+    let max_d2: f64 = max_d * max_d
+
+    let ni: u64 = 0u64
+    while ni < w.nodes.len() {
+        let pos: BlockCoord = w.nodes[ni].pos
+        let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+        if pos.dim == cam.dim && block_is_drawer(sp) {
+            let dx: f64 = (pos.x.to_f64() + 0.5f64) - cam.x
+            let dy: f64 = (pos.y.to_f64() + 0.5f64) - cam.y
+            let dz: f64 = (pos.z.to_f64() + 0.5f64) - cam.z
+            if dx * dx + dy * dy + dz * dz <= max_d2 {
+                let f: u8 = w.nodes[ni].facing
+                let sf: u8 = w.nodes[ni].subfacing
+                let basis: FaceBasis = face_basis(f, sf)
+                let fc: [f64; 3] = local_to_world(pos, basis, 0.5f64, 0.5f64, 0.0f64)
+                let dot: f64 = (cam.x - fc[0u64]) * basis.normal[0u64]
+                    + (cam.y - fc[1u64]) * basis.normal[1u64]
+                    + (cam.z - fc[2u64]) * basis.normal[2u64]
+                if dot > -0.1f64 {
+                    let quat: [f32; 4] = face_quat(f, sf)
+                    let np: BlockCoord = coord_step(pos, f)
+                    let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(np.dim, np.x, np.y, np.z)
+                    let opts: DrawerOptions = w.nodes[ni].options
+                    let is_void: bool = w.node_is_void(ni)
+                    rnd_push_upgrades(mut rc, w.nodes[ni], is_void, basis, quat, ids, bl, sl)
+
+                    if sp.kind == .StandardDrawer || sp.kind == .EnderDrawer {
+                        if sp.slots == 1u8 {
+                            let (ih, im, _ms, amt, cap): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, 0u64, cfg, ic, ids)
+                            rnd_push_item_slot(mut rc, cam, pos, basis, quat, 0.5f64, 0.52f64, 0.48f32, 0.16f64, 0.011f32, 0.105f64, 0.50f64, 0.075f64, ih, im, amt, cap, opts, bl, sl)
+                        } else if sp.slots == 2u8 {
+                            let (ih0, im0, _m0, a0, c0): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, 0u64, cfg, ic, ids)
+                            let (ih1, im1, _m1, a1, c1): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, 1u64, cfg, ic, ids)
+                            rnd_push_item_slot(mut rc, cam, pos, basis, quat, 0.5f64, 0.77f64, 0.25f32, 0.60f64, 0.0075f32, 0.58f64, 0.30f64, 0.04f64, ih0, im0, a0, c0, opts, bl, sl)
+                            rnd_push_item_slot(mut rc, cam, pos, basis, quat, 0.5f64, 0.27f64, 0.25f32, 0.10f64, 0.0075f32, 0.08f64, 0.30f64, 0.04f64, ih1, im1, a1, c1, opts, bl, sl)
+                        } else {
+                            let coords: [(f64, f64); 4] = [(0.25f64, 0.77f64), (0.75f64, 0.77f64), (0.25f64, 0.27f64), (0.75f64, 0.27f64)]
+                            let s: u64 = 0u64
+                            while s < 4u64 {
+                                let (ih, im, _ms, amt, cap): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, s, cfg, ic, ids)
+                                let (cu, cv): (f64, f64) = coords[s]
+                                rnd_push_item_slot(mut rc, cam, pos, basis, quat, cu, cv, 0.24f32, cv - 0.165f64, 0.007f32, cv - 0.185f64, 0.26f64, 0.038f64, ih, im, amt, cap, opts, bl, sl)
+                                s += 1u64
+                            }
+                        }
+                    } else if sp.kind == .SimpleCompactingDrawer {
+                        let (ih0, im0, _m0, a0, c0): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, 0u64, cfg, ic, ids)
+                        let (ih1, im1, _m1, a1, c1): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, 1u64, cfg, ic, ids)
+                        rnd_push_item_slot(mut rc, cam, pos, basis, quat, 0.5f64, 0.27f64, 0.25f32, 0.10f64, 0.0075f32, 0.08f64, 0.30f64, 0.04f64, ih0, im0, a0, c0, opts, bl, sl)
+                        rnd_push_item_slot(mut rc, cam, pos, basis, quat, 0.5f64, 0.77f64, 0.25f32, 0.60f64, 0.0075f32, 0.58f64, 0.30f64, 0.04f64, ih1, im1, a1, c1, opts, bl, sl)
+                    } else if sp.kind == .CompactingDrawer {
+                        let coords: [(f64, f64); 3] = [(0.75f64, 0.27f64), (0.25f64, 0.27f64), (0.5f64, 0.77f64)]
+                        let s: u64 = 0u64
+                        while s < 3u64 {
+                            let (ih, im, _ms, amt, cap): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, s, cfg, ic, ids)
+                            let (cu, cv): (f64, f64) = coords[s]
+                            rnd_push_item_slot(mut rc, cam, pos, basis, quat, cu, cv, 0.24f32, cv - 0.165f64, 0.007f32, cv - 0.185f64, 0.26f64, 0.038f64, ih, im, amt, cap, opts, bl, sl)
+                            s += 1u64
+                        }
+                    } else if sp.kind == .FluidDrawer {
+                        let locked: bool = w.nodes[ni].locked
+                        let cr: bool = w.nodes[ni].is_creative()
+                        let cap: i64 = w.nodes[ni].fluid_tank_capacity(cfg)
+                        if sp.slots == 1u8 {
+                            rnd_push_fluid_tank(mut rc, cam, pos, basis, quat, 1.55f64 / 16.0f64, 14.45f64 / 16.0f64, 1.55f64 / 16.0f64, 12.9f64 / 16.0f64, 0.5f64, 0.12f64, 0.45f64, w.nodes[ni].tanks[0u64], locked, cr, cap, opts, ids, bl, sl, client_tick)
+                        } else if sp.slots == 2u8 {
+                            rnd_push_fluid_tank(mut rc, cam, pos, basis, quat, 1.55f64 / 16.0f64, 14.45f64 / 16.0f64, 9.53f64 / 16.0f64, 5.0f64 / 16.0f64, 0.5f64, 0.60f64, 0.36f64, w.nodes[ni].tanks[0u64], locked, cr, cap, opts, ids, bl, sl, client_tick)
+                            rnd_push_fluid_tank(mut rc, cam, pos, basis, quat, 1.55f64 / 16.0f64, 14.45f64 / 16.0f64, 1.53f64 / 16.0f64, 5.0f64 / 16.0f64, 0.5f64, 0.10f64, 0.36f64, w.nodes[ni].tanks[1u64], locked, cr, cap, opts, ids, bl, sl, client_tick)
+                        } else {
+                            rnd_push_fluid_tank(mut rc, cam, pos, basis, quat, 1.5f64 / 16.0f64, 7.5f64 / 16.0f64, 9.53f64 / 16.0f64, 5.0f64 / 16.0f64, 0.25f64, 0.60f64, 0.24f64, w.nodes[ni].tanks[0u64], locked, cr, cap, opts, ids, bl, sl, client_tick)
+                            rnd_push_fluid_tank(mut rc, cam, pos, basis, quat, 8.5f64 / 16.0f64, 14.5f64 / 16.0f64, 9.53f64 / 16.0f64, 5.0f64 / 16.0f64, 0.75f64, 0.60f64, 0.24f64, w.nodes[ni].tanks[1u64], locked, cr, cap, opts, ids, bl, sl, client_tick)
+                            rnd_push_fluid_tank(mut rc, cam, pos, basis, quat, 1.5f64 / 16.0f64, 7.5f64 / 16.0f64, 1.53f64 / 16.0f64, 5.0f64 / 16.0f64, 0.25f64, 0.10f64, 0.24f64, w.nodes[ni].tanks[2u64], locked, cr, cap, opts, ids, bl, sl, client_tick)
+                            rnd_push_fluid_tank(mut rc, cam, pos, basis, quat, 8.5f64 / 16.0f64, 14.5f64 / 16.0f64, 1.53f64 / 16.0f64, 5.0f64 / 16.0f64, 0.75f64, 0.10f64, 0.24f64, w.nodes[ni].tanks[3u64], locked, cr, cap, opts, ids, bl, sl, client_tick)
+                        }
+                    }
+                }
+            }
+        }
+        ni += 1u64
+    }
+
+    // Controller `LinkingTool` 3D overlay.
+    if held_link is .Some(ld) {
+        if ld.has_controller && ld.controller.dim == cam.dim {
+            if w.find_node(ld.controller) is .Some(ci) {
+                if block_spec(w.nodes[ci].block_idx).kind == .Controller {
+                    if ld.has_first && ld.first_pos.dim == cam.dim {
+                        let orig: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
+                        let dir: marrow.Vec3d = look_dir_from_angles(cam.yaw, cam.pitch)
+                        let end_p: BlockCoord = match marrow.WorldRead.raycast(cam.dim, orig, dir, 8.0f32) {
+                            .Some(h) => BlockCoord.new(h.dim, h.x, h.y, h.z),
+                            .None => ld.first_pos,
+                        }
+                        let x0: f64 = (if ld.first_pos.x < end_p.x { ld.first_pos.x } else { end_p.x }).to_f64() - 0.005f64
+                        let y0: f64 = (if ld.first_pos.y < end_p.y { ld.first_pos.y } else { end_p.y }).to_f64() - 0.005f64
+                        let z0: f64 = (if ld.first_pos.z < end_p.z { ld.first_pos.z } else { end_p.z }).to_f64() - 0.005f64
+                        let x1: f64 = (if ld.first_pos.x > end_p.x { ld.first_pos.x } else { end_p.x }).to_f64() + 1.005f64
+                        let y1: f64 = (if ld.first_pos.y > end_p.y { ld.first_pos.y } else { end_p.y }).to_f64() + 1.005f64
+                        let z1: f64 = (if ld.first_pos.z > end_p.z { ld.first_pos.z } else { end_p.z }).to_f64() + 1.005f64
+                        push_wire_box(mut rc.lines, cam, x0, y0, z0, x1, y1, z1, 0xFFFF_FFFFu32, 2.5f32, true)
+                    } else {
+                        let cp: BlockCoord = ld.controller
+                        push_wire_box(mut rc.lines, cam, cp.x.to_f64() - 0.004f64, cp.y.to_f64() - 0.004f64, cp.z.to_f64() - 0.004f64, cp.x.to_f64() + 1.004f64, cp.y.to_f64() + 1.004f64, cp.z.to_f64() + 1.004f64, 0xFFFF_FFFFu32, 2.5f32, true)
+                        let li: u64 = 0u64
+                        while li < w.nodes[ci].connected.len() && li < RND_MAX_LINK_BOXES {
+                            let lp: BlockCoord = w.nodes[ci].connected[li]
+                            push_wire_box(mut rc.lines, cam, lp.x.to_f64() - 0.004f64, lp.y.to_f64() - 0.004f64, lp.z.to_f64() - 0.004f64, lp.x.to_f64() + 1.004f64, lp.y.to_f64() + 1.004f64, lp.z.to_f64() + 1.004f64, 0xFFFF_FFFFu32, 2.0f32, true)
+                            li += 1u64
+                        }
+                        let range: f64 = w.nodes[ci].storage_multiplier(cfg)
+                        if range <= 256.0f64 {
+                            let pad: f64 = range + 0.001f64
+                            let rx0: f64 = cp.x.to_f64() - pad
+                            let ry0: f64 = cp.y.to_f64() - pad
+                            let rz0: f64 = cp.z.to_f64() - pad
+                            let rx1: f64 = cp.x.to_f64() + 1.0f64 + pad
+                            let ry1: f64 = cp.y.to_f64() + 1.0f64 + pad
+                            let rz1: f64 = cp.z.to_f64() + 1.0f64 + pad
+                            push_wire_box(mut rc.lines, cam, rx0, ry0, rz0, rx1, ry1, rz1, 0x80FF_80FFu32, 2.0f32, true)
+                            let _ = rnd_ensure_white(mut rc)
+                            rnd_push_filled_box(mut rc.vfx_white, cam, rx0, ry0, rz0, rx1, ry1, rz1, 128u8, 255u8, 128u8, 48u8)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let drawn: u32 = 0u32
+    if !rc.vfx_water.indices.is_empty() && rc.tex_water != 0u32 {
+        if marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, rc.tex_water, rc.vfx_water.verts.view_of(), rc.vfx_water.indices.view_of()) { drawn += 1u32 }
+    }
+    if !rc.vfx_lava.indices.is_empty() && rc.tex_lava != 0u32 {
+        if marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, rc.tex_lava, rc.vfx_lava.verts.view_of(), rc.vfx_lava.indices.view_of()) { drawn += 1u32 }
+    }
+    if !rc.vfx_milk.indices.is_empty() && rc.tex_milk != 0u32 {
+        if marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, rc.tex_milk, rc.vfx_milk.verts.view_of(), rc.vfx_milk.indices.view_of()) { drawn += 1u32 }
+    }
+    if !rc.vfx_ind.indices.is_empty() {
+        let tid: u32 = rnd_ensure_indicator(mut rc)
+        if tid != 0u32 {
+            if marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tid, rc.vfx_ind.verts.view_of(), rc.vfx_ind.indices.view_of()) { drawn += 1u32 }
+        }
+    }
+    if !rc.vfx_white.indices.is_empty() && rc.tex_white != 0u32 {
+        if marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, rc.tex_white, rc.vfx_white.verts.view_of(), rc.vfx_white.indices.view_of()) { drawn += 1u32 }
+    }
+    if !rc.world_items.is_empty() {
+        drawn += marrow.Gpu.world_item_draw(rc.world_items.view_of())
+    }
+    if !rc.world_text.cmds.is_empty() {
+        drawn += marrow.Gpu.world_text_draw(rc.world_text.cmds.view_of(), rc.world_text.pool.view_of())
+    }
+    if !rc.lines.is_empty() {
+        marrow.Gpu.line_draw(rc.lines.view_of(), false)
+        drawn += rc.lines.len().to_u32()
+    }
+    drawn
+}

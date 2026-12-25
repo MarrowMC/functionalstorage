@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:copper_upgrade",
+  "category": "misc",
+  "pattern": [
+    "IBI",
+    "CDC",
+    "IBI"
+  ],
+  "key": {
+    "B": "minecraft:copper_block",
+    "C": "#c:chests/wooden",
+    "D": "#functionalstorage:drawer",
+    "I": "minecraft:copper_ingot"
+  },
+  "result": {
+    "id": "functionalstorage:copper_upgrade"
+  }
+}

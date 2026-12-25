@@ -1,0 +1,350 @@
+{
+  "multipart": [
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "down"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 90,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "down",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 90,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "up"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 90,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "up",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 90,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "north"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "north",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "south"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 90,
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "south",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 90,
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "west"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 90,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "west",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 90,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "east"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 90,
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "down",
+        "subfacing": "east",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 90,
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "down"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 270,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "down",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 270,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "up"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 270,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "up",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 270,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "north"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 270,
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "north",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 270,
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "south"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "south",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "west"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 270,
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "west",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 270,
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "east"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "x": 270,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "up",
+        "subfacing": "east",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "x": 270,
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "north"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2"
+      }
+    },
+    {
+      "when": {
+        "facing": "north",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock"
+      }
+    },
+    {
+      "when": {
+        "facing": "south"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "facing": "south",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "facing": "west"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "west",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "east"
+      },
+      "apply": {
+        "model": "functionalstorage:block/acacia_2",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "east",
+        "locked": "true"
+      },
+      "apply": {
+        "model": "functionalstorage:block/lock",
+        "y": 90
+      }
+    }
+  ]
+}

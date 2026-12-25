@@ -1,0 +1,716 @@
+namespace functionalstorage
+
+// `VCAT` v1 item metadata catalog, Ender Drawer 5-item frequency display lookup,
+// datapack tag cache (`drawer_storage_denylist`, `creative_vending_denylist`,
+// `creative_vending_upgrade_incompatible`, `fluid_drawer_storage_denylist`,
+// `armory_cabinet_insertable`, `ignore_crafting_check`), and dynamic 2-way
+// 2x2/3x3 + `custom_compacting` tier registry matching upstream `CompactingUtil`.
+
+/// One compacting conversion rule (`rate` of `lower` <-> `1` of `upper`).
+@derive(Copy, Eq)
+pub struct CompRule {
+    /// Higher-tier (compressed) item `xxh64`.
+    pub upper: u64
+    /// Lower-tier (uncompressed) item `xxh64`.
+    pub lower: u64
+    /// Number of `lower` items per `1` `upper` item (`2..=64`).
+    pub rate: u32
+}
+
+/// One resolved slot in a `CompactingDrawer` or `SimpleCompactingDrawer`.
+@derive(Copy, Eq)
+pub struct CompResult {
+    /// Canonical item `xxh64` (`0` when unused/empty).
+    pub item_hash: u64
+    /// Interned `meta_id` (`0` for plain items).
+    pub meta_id: u32
+    /// Number of base (lowest-tier) units required for `1` of this item (`>= 1`).
+    pub needed: i64
+}
+
+/// Returns an empty `CompResult`.
+@budget(max_heap_allocs: 0)
+pub fn CompResult.empty() -> CompResult {
+    CompResult { item_hash: 0u64, meta_id: 0u32, needed: 1i64 }
+}
+
+/// Returns `true` when this tier is empty.
+@budget(max_heap_allocs: 0)
+pub fn CompResult.is_empty(r: CompResult) -> bool {
+    r.item_hash == 0u64
+}
+
+/// Cached item metadata decoded from `VCAT` v1.
+pub struct ItemCatalog {
+    /// `item_hash -> max_stack` (`1..=255`).
+    pub max_stack: Map<u64, u16>
+    /// `item_hash -> namespace xxh64`.
+    pub ns_hash: Map<u64, u64>
+    /// `item_hash -> "ns:path"`.
+    pub id_str: Map<u64, str>
+    /// `item_hash -> localized display name`.
+    pub display_name: Map<u64, str>
+    /// Ordered list of non-air `minecraft:*` item hashes for Ender frequency icons.
+    pub mc_freq_items: Vec<u64>
+    /// Last ingested `VCAT` hex string length.
+    pub last_vcat_len: u64
+    /// Last ingested `VCAT` hex string digest.
+    pub last_vcat_hash: u64
+}
+
+/// Creates an empty `ItemCatalog` seeded with a small deterministic fallback icon
+/// palette for `EnderDrawerBlock.getFrequencyDisplay` when `VCAT` is absent (e.g. `SimHost`).
+pub fn ItemCatalog.new() -> ItemCatalog {
+    let fb: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    fb.push(content.id_hash_full("minecraft:diamond"))
+    fb.push(content.id_hash_full("minecraft:emerald"))
+    fb.push(content.id_hash_full("minecraft:gold_ingot"))
+    fb.push(content.id_hash_full("minecraft:iron_ingot"))
+    fb.push(content.id_hash_full("minecraft:copper_ingot"))
+    fb.push(content.id_hash_full("minecraft:amethyst_shard"))
+    fb.push(content.id_hash_full("minecraft:ender_pearl"))
+    fb.push(content.id_hash_full("minecraft:blaze_rod"))
+    fb.push(content.id_hash_full("minecraft:redstone"))
+    fb.push(content.id_hash_full("minecraft:lapis_lazuli"))
+    fb.push(content.id_hash_full("minecraft:quartz"))
+    fb.push(content.id_hash_full("minecraft:glowstone_dust"))
+    fb.push(content.id_hash_full("minecraft:apple"))
+    fb.push(content.id_hash_full("minecraft:feather"))
+    fb.push(content.id_hash_full("minecraft:slime_ball"))
+    fb.push(content.id_hash_full("minecraft:nether_star"))
+    ItemCatalog {
+        max_stack: Map.new<u64, u16>(),
+        ns_hash: Map.new<u64, u64>(),
+        id_str: Map.new<u64, str>(),
+        display_name: Map.new<u64, str>(),
+        mc_freq_items: move fb,
+        last_vcat_len: 0u64,
+        last_vcat_hash: 0u64,
+    }
+}
+
+/// Returns the known `max_stack` for `item_hash`, defaulting to `64`.
+@budget(max_heap_allocs: 0)
+pub fn ItemCatalog.max_stack_of(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> u16 {
+    if item_hash == 0u64 { return 64u16 }
+    if ids.find_item(item_hash) is .Some(ii) {
+        return item_spec(ii).max_stack
+    }
+    if item_hash == ids.mc_bucket { return 16u16 }
+    if item_hash == ids.mc_water_bucket || item_hash == ids.mc_lava_bucket
+        || item_hash == ids.mc_milk_bucket || item_hash == ids.mc_potion
+        || item_hash == ids.mc_enchanted_book
+    {
+        return 1u16
+    }
+    match ic.max_stack.lookup(item_hash) {
+        .Some(ms) => if ms == 0u16 { 64u16 } else { ms },
+        .None => 64u16,
+    }
+}
+
+/// Returns the full `"ns:path"` string for `item_hash` when known.
+pub fn ItemCatalog.id_of(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> str {
+    if ids.mod_id_str(item_hash) is .Some(s) {
+        return s
+    }
+    match ic.id_str.lookup(item_hash) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+/// Returns the display name for `item_hash` when known.
+pub fn ItemCatalog.name_of(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> str {
+    if ids.find_item(item_hash) is .Some(ii) {
+        return item_display_name(ii).clone()
+    }
+    if ids.find_block(item_hash) is .Some(bi) {
+        return block_gui_title(bi)
+    }
+    match ic.display_name.lookup(item_hash) {
+        .Some(v) => if !v.is_empty() { return v },
+        .None => {}
+    }
+    ic.id_of(ids, item_hash)
+}
+
+/// Returns `true` when `item_hash` is known to belong to a non-`minecraft` namespace.
+pub fn ItemCatalog.is_non_minecraft(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> bool {
+    let s: str = ic.id_of(ids, item_hash)
+    if s.is_empty() { return false }
+    !s.starts_with("minecraft:")
+}
+
+/// Computes the deterministic list of vanilla item icons representing an Ender
+/// Drawer frequency string (one icon per `'-'`-separated segment, up to 8).
+pub fn ender_frequency_icons(ic: ItemCatalog, freq: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if freq.is_empty() || ic.mc_freq_items.is_empty() { return out }
+    let parts: Vec<str> = freq.split("-")
+    let n: u64 = ic.mc_freq_items.len()
+    let i: u64 = 0u64
+    while i < parts.len() && i < 8u64 {
+        let h: u64 = marrow.channel_hash(parts[i])
+        out.push(ic.mc_freq_items[h % n])
+        i += 1u64
+    }
+    out
+}
+
+/// Decodes a hex string into raw bytes with an upper byte bound.
+pub fn decode_hex_bounded(hex: str, max_out_bytes: u64) -> Option<Vec<u8>> {
+    let n: u64 = hex.len()
+    if n == 0u64 || (n & 1u64) != 0u64 || (n / 2u64) > max_out_bytes {
+        return .None
+    }
+    prim.decode_hex_bytes(hex)
+}
+
+priv const CMP_VCAT_MAGIC: u32 = 0x5441_4356u32
+priv const CMP_VCAT_HDR: u64 = 16u64
+priv const CMP_VCAT_ENTRY: u64 = 20u64
+priv const CMP_MAX_VCAT_ENTRIES: u32 = 131_072u32
+
+/// Parses raw `VCAT` v1 bytes into `ic` (fail-closed on malformed data).
+pub fn ItemCatalog.load_vcat(mut ic: ItemCatalog, raw: [u8]) -> u32 {
+    let n: u64 = raw.len()
+    if n < CMP_VCAT_HDR { return 0u32 }
+    if wire.get_u32_le(raw, 0u64) != CMP_VCAT_MAGIC || raw[4u64] != 1u8 { return 0u32 }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let total: u32 = wire.get_u32_le(raw, 12u64)
+    if count > CMP_MAX_VCAT_ENTRIES || total.to_u64() > n { return 0u32 }
+    let limit: u64 = total.to_u64()
+    let pos: u64 = CMP_VCAT_HDR
+    let loaded: u32 = 0u32
+    let freq_list: Vec<u64> = Vec.new<u64>()
+    let i: u32 = 0u32
+    while i < count {
+        if limit - pos < CMP_VCAT_ENTRY { break }
+        let kind: u8 = raw[pos]
+        let ms: u8 = raw[pos + 1u64]
+        let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        let nm_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
+        let tb_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
+        let hash: u64 = wire.get_u64_le(raw, pos + 12u64)
+        let s0: u64 = pos + CMP_VCAT_ENTRY
+        if id_len > limit - s0 || nm_len > limit - (s0 + id_len) || tb_len > limit - (s0 + id_len + nm_len) {
+            break
+        }
+        if kind == 0u8 && hash != 0u64 && id_len > 0u64 {
+            let id_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(raw[s0..(s0 + id_len)])?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if id_opt is .Some(id_s) {
+                let clamp_ms: u16 = if ms == 0u8 { 64u16 } else { ms.to_u16() }
+                ic.max_stack.insert(hash, clamp_ms)
+                let colon: Option<u64> = try { .Some(id_s.find(":")?) } catch { NotFound { .. } => .None }
+                if colon is .Some(ci) {
+                    let ns_part: str = id_s[0u64..ci].clone()
+                    ic.ns_hash.insert(hash, marrow.channel_hash(ns_part))
+                }
+                if id_s.starts_with("minecraft:") && !std.bytes.eq(id_s, "minecraft:air")
+                    && !id_s.ends_with("_spawn_egg") && freq_list.len() < 2048u64
+                {
+                    freq_list.push(hash)
+                }
+                ic.id_str.insert(hash, move id_s)
+                if nm_len > 0u64 {
+                    let nm_opt: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(raw[(s0 + id_len)..(s0 + id_len + nm_len)])?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if nm_opt is .Some(nm_s) {
+                        ic.display_name.insert(hash, move nm_s)
+                    }
+                }
+                loaded += 1u32
+            }
+        }
+        pos = s0 + id_len + nm_len + tb_len
+        i += 1u32
+    }
+    if freq_list.len() >= 16u64 {
+        ic.mc_freq_items = move freq_list
+    }
+    loaded
+}
+
+/// Pure, service-free policy cache for Functional Storage's 6 datapack tags
+/// (refreshed from `Data.tag_has` / `Data.read_data_resource` on load and `/reload`).
+pub struct TagPolicy {
+    /// `functionalstorage:drawer_storage_denylist`.
+    pub drawer_deny: Set<u64>
+    /// `functionalstorage:creative_vending_denylist`.
+    pub vending_deny: Set<u64>
+    /// `functionalstorage:creative_vending_upgrade_incompatible`.
+    pub vending_incompat: Set<u64>
+    /// `functionalstorage:fluid_drawer_storage_denylist`.
+    pub fluid_deny: Set<u64>
+    /// `functionalstorage:armory_cabinet_insertable` (explicit datapack entries).
+    pub armory_allow: Set<u64>
+    /// `functionalstorage:ignore_crafting_check`.
+    pub ignore_craft: Set<u64>
+    /// Last observed `Data.data_revision()`.
+    pub last_data_rev: u64
+}
+
+/// Creates an empty `TagPolicy`.
+pub fn TagPolicy.new() -> TagPolicy {
+    TagPolicy {
+        drawer_deny: Set.new<u64>(),
+        vending_deny: Set.new<u64>(),
+        vending_incompat: Set.new<u64>(),
+        fluid_deny: Set.new<u64>(),
+        armory_allow: Set.new<u64>(),
+        ignore_craft: Set.new<u64>(),
+        last_data_rev: std.u64.MAX,
+    }
+}
+
+/// Returns `true` when `item_hash` may be stored in an item drawer.
+@budget(max_heap_allocs: 0)
+pub fn TagPolicy.can_store_item(tp: TagPolicy, item_hash: u64, is_creative: bool) -> bool {
+    if item_hash == 0u64 { return false }
+    if tp.drawer_deny.contains(item_hash) { return false }
+    if is_creative && tp.vending_deny.contains(item_hash) { return false }
+    true
+}
+
+/// Returns `true` when `fluid_hash` may be stored in a fluid drawer.
+@budget(max_heap_allocs: 0)
+pub fn TagPolicy.can_store_fluid(tp: TagPolicy, fluid_hash: u64) -> bool {
+    fluid_hash != 0u64 && !tp.fluid_deny.contains(fluid_hash)
+}
+
+/// Returns `true` when `upgrade_hash` is incompatible with `creative_vending_upgrade`.
+@budget(max_heap_allocs: 0)
+pub fn TagPolicy.is_vending_incompat(tp: TagPolicy, upgrade_hash: u64) -> bool {
+    tp.vending_incompat.contains(upgrade_hash)
+}
+
+/// Extracts literal `"ns:path"` item/fluid entries from a vanilla tag JSON blob.
+/// Respects `"replace": true` when `allow_replace` is set.
+pub fn parse_tag_json_into(raw: [u8], mut out: Set<u64>) {
+    let txt_opt: Option<str> = try { .Some(std.text.from_utf8_slice(raw)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(txt) = txt_opt else { return }
+    if txt.contains("\"replace\":true") || txt.contains("\"replace\": true") {
+        out.clear()
+    }
+    let vpos_opt: Option<u64> = try { .Some(txt.find("\"values\"")?) } catch { NotFound { .. } => .None }
+    let .Some(vpos) = vpos_opt else { return }
+    let i: u64 = vpos + 8u64
+    let n: u64 = txt.len()
+    while i < n && txt.byte(i) != 91u8 { i += 1u64 } // '['
+    if i >= n { return }
+    i += 1u64
+    while i < n && txt.byte(i) != 93u8 { // ']'
+        if txt.byte(i) == 34u8 { // '"'
+            let s0: u64 = i + 1u64
+            let j: u64 = s0
+            while j < n && txt.byte(j) != 34u8 {
+                if txt.byte(j) == 92u8 { j += 1u64 }
+                j += 1u64
+            }
+            if j < n && j > s0 {
+                let tok: str = txt[s0..j].clone()
+                if !tok.starts_with("#") && tok.contains(":") && !std.bytes.eq(tok, "id") {
+                    let _ = out.insert(content.id_hash_full(tok))
+                }
+            }
+            i = j + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Parses a single `functionalstorage:custom_compacting` JSON file into a `CompRule`.
+pub fn parse_custom_compacting_json(raw: [u8]) -> Option<CompRule> {
+    let txt_opt: Option<str> = try { .Some(std.text.from_utf8_slice(raw)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(txt) = txt_opt else { return .None }
+    let hi_id: str = cmp_extract_obj_str(txt, "\"higher_input\"", "\"id\"") ?? "".clone()
+    let lo_id: str = cmp_extract_obj_str(txt, "\"lower_input\"", "\"id\"") ?? "".clone()
+    if hi_id.is_empty() || lo_id.is_empty() { return .None }
+    let lo_cnt: u64 = cmp_extract_obj_u64(txt, "\"lower_input\"", "\"count\"") ?? 1u64
+    if lo_cnt < 2u64 || lo_cnt > 64u64 { return .None }
+    let uh: u64 = content.id_hash_full(hi_id)
+    let lh: u64 = content.id_hash_full(lo_id)
+    if uh == 0u64 || lh == 0u64 || uh == lh { return .None }
+    .Some(CompRule { upper: uh, lower: lh, rate: lo_cnt.to_u32() })
+}
+
+priv fn cmp_find_obj_span(txt: str, key: str) -> Option<(u64, u64)> {
+    let kp: u64 = try { txt.find(key)? } catch { NotFound { .. } => return .None }
+    let n: u64 = txt.len()
+    let i: u64 = kp + key.len()
+    while i < n && txt.byte(i) != 123u8 { i += 1u64 } // '{'
+    if i >= n { return .None }
+    let s0: u64 = i
+    let depth: u32 = 0u32
+    while i < n {
+        let c: u8 = txt.byte(i)
+        if c == 123u8 { depth += 1u32 }
+        else if c == 125u8 {
+            depth -= 1u32
+            if depth == 0u32 { return .Some((s0, i + 1u64)) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cmp_extract_obj_str(txt: str, obj_key: str, field_key: str) -> Option<str> {
+    let .Some((s0, s1)) = cmp_find_obj_span(txt, obj_key) else { return .None }
+    let sub: str = txt[s0..s1].clone()
+    let fp: u64 = try { sub.find(field_key)? } catch { NotFound { .. } => return .None }
+    let n: u64 = sub.len()
+    let i: u64 = fp + field_key.len()
+    while i < n && sub.byte(i) != 58u8 { i += 1u64 } // ':'
+    while i < n && sub.byte(i) != 34u8 { i += 1u64 } // '"'
+    if i + 1u64 >= n { return .None }
+    let a: u64 = i + 1u64
+    let b: u64 = a
+    while b < n && sub.byte(b) != 34u8 { b += 1u64 }
+    if b >= n || b == a { return .None }
+    .Some(sub[a..b].clone())
+}
+
+priv fn cmp_extract_obj_u64(txt: str, obj_key: str, field_key: str) -> Option<u64> {
+    let .Some((s0, s1)) = cmp_find_obj_span(txt, obj_key) else { return .None }
+    let sub: str = txt[s0..s1].clone()
+    let fp: u64 = try { sub.find(field_key)? } catch { NotFound { .. } => return .None }
+    let n: u64 = sub.len()
+    let i: u64 = fp + field_key.len()
+    while i < n && sub.byte(i) != 58u8 { i += 1u64 }
+    i += 1u64
+    while i < n && (sub.byte(i) == 32u8 || sub.byte(i) == 9u8 || sub.byte(i) == 10u8 || sub.byte(i) == 13u8) {
+        i += 1u64
+    }
+    let a: u64 = i
+    while i < n && sub.byte(i) >= 48u8 && sub.byte(i) <= 57u8 { i += 1u64 }
+    if i == a { return .None }
+    let ds: str = sub[a..i].clone()
+    try { .Some(std.num.parse_u64(ds)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Returns the 6 built-in upstream `data/functionalstorage/compacting/*.json` rules.
+pub fn default_custom_compacting_rules() -> Vec<CompRule> {
+    let out: Vec<CompRule> = Vec.with_capacity<CompRule>(6u64)
+    out.push(CompRule { upper: content.id_hash_full("minecraft:amethyst_block"), lower: content.id_hash_full("minecraft:amethyst_shard"), rate: 4u32 })
+    out.push(CompRule { upper: content.id_hash_full("minecraft:glowstone"), lower: content.id_hash_full("minecraft:glowstone_dust"), rate: 4u32 })
+    out.push(CompRule { upper: content.id_hash_full("minecraft:packed_ice"), lower: content.id_hash_full("minecraft:ice"), rate: 9u32 })
+    out.push(CompRule { upper: content.id_hash_full("minecraft:blue_ice"), lower: content.id_hash_full("minecraft:packed_ice"), rate: 9u32 })
+    out.push(CompRule { upper: content.id_hash_full("minecraft:melon"), lower: content.id_hash_full("minecraft:melon_slice"), rate: 9u32 })
+    out.push(CompRule { upper: content.id_hash_full("minecraft:quartz_block"), lower: content.id_hash_full("minecraft:quartz"), rate: 4u32 })
+    out
+}
+
+/// Dynamic compacting tier registry (custom compacting rules + 2-way verified `MRC2`
+/// 2x2/3x3 crafting recipes + `ignore_crafting_check` one-way recipes).
+pub struct CompTierRegistry {
+    /// Custom compacting rules (loaded from `data/*/compacting/*.json`, checked first).
+    pub custom_rules: Vec<CompRule>
+    /// Verified 2-way (or `ignore_crafting_check`) crafting rules.
+    pub recipe_rules: Vec<CompRule>
+    /// Raw forward (compress) edges from `MRC2`.
+    pub fwd: Vec<CompRule>
+    /// Raw reverse (decompress) edges from `MRC2`.
+    pub rev: Vec<CompRule>
+    /// Last ingested `MRC2` hex string length.
+    pub last_mrc2_len: u64
+    /// Last ingested `MRC2` hex string digest.
+    pub last_mrc2_hash: u64
+}
+
+/// Creates a `CompTierRegistry` seeded with the 6 default upstream `custom_compacting` rules.
+pub fn CompTierRegistry.new() -> CompTierRegistry {
+    CompTierRegistry {
+        custom_rules: default_custom_compacting_rules(),
+        recipe_rules: Vec.new<CompRule>(),
+        fwd: Vec.new<CompRule>(),
+        rev: Vec.new<CompRule>(),
+        last_mrc2_len: 0u64,
+        last_mrc2_hash: 0u64,
+    }
+}
+
+/// Clears all `MRC2`-derived edges (keeps `custom_rules`).
+pub fn CompTierRegistry.clear_recipes(mut r: CompTierRegistry) {
+    r.recipe_rules.clear()
+    r.fwd.clear()
+    r.rev.clear()
+}
+
+/// Adds a verified 2-way rule directly (used by unit tests and `match_crafting` discovery).
+pub fn CompTierRegistry.add_rule(mut r: CompTierRegistry, upper: u64, lower: u64, rate: u32) {
+    if upper == 0u64 || lower == 0u64 || upper == lower || rate < 2u32 || rate > 64u32 { return }
+    let i: u64 = 0u64
+    while i < r.recipe_rules.len() {
+        let e: CompRule = r.recipe_rules[i]
+        if e.upper == upper && e.lower == lower && e.rate == rate { return }
+        i += 1u64
+    }
+    r.recipe_rules.push(CompRule { upper: upper, lower: lower, rate: rate })
+}
+
+/// Ingests an `MRC2` recipe graph buffer and rebuilds verified 2-way 2x2/3x3 rules.
+pub fn CompTierRegistry.ingest_mrc2(mut r: CompTierRegistry, raw: [u8], ignore_check: Set<u64>) -> u32 {
+    let .Ok(view) = craft.MrcpView.open_any(raw) else { return 0u32 }
+    let rc: u32 = view.recipe_count()
+    let ri: u32 = 0u32
+    while ri < rc {
+        if view.recipe_at(raw, ri) is .Some(rec) {
+            cmp_inspect_recipe(mut r, view, raw, ri, rec)
+        }
+        ri += 1u32
+    }
+    r.rebuild_verified(ignore_check)
+    r.recipe_rules.len().to_u32()
+}
+
+/// Rebuilds `recipe_rules` from `fwd`, `rev`, and `ignore_crafting_check`.
+pub fn CompTierRegistry.rebuild_verified(mut r: CompTierRegistry, ignore_check: Set<u64>) {
+    r.recipe_rules.clear()
+    let fi: u64 = 0u64
+    while fi < r.fwd.len() {
+        let f: CompRule = r.fwd[fi]
+        let ok: bool = ignore_check.contains(f.lower) || ignore_check.contains(f.upper)
+        if !ok {
+            let ri: u64 = 0u64
+            while ri < r.rev.len() {
+                let rv: CompRule = r.rev[ri]
+                if rv.upper == f.upper && rv.lower == f.lower && rv.rate == f.rate {
+                    ok = true
+                    break
+                }
+                ri += 1u64
+            }
+        }
+        if ok {
+            r.add_rule(f.upper, f.lower, f.rate)
+        }
+        fi += 1u64
+    }
+}
+
+priv fn cmp_inspect_recipe(
+    mut r: CompTierRegistry,
+    view: craft.MrcpView,
+    raw: [u8],
+    rec_idx: u32,
+    rec: craft.MrcpRecipe,
+) {
+    if rec.recipe_type != craft.MRCP_TYPE_SHAPED && rec.recipe_type != craft.MRCP_TYPE_SHAPELESS {
+        return
+    }
+    if rec.out_len != 1u16 { return }
+    let .Some(out) = view.output_at(raw, rec.out_off) else { return }
+    if out.key == 0u64 || out.chance_bps != 10000u16 { return }
+    let in_n: u32 = rec.in_len.to_u32()
+    if in_n == 0u32 || in_n > 64u32 { return }
+
+    // 1-input decompress -> 4 or 9.
+    if (out.count == 4i64 || out.count == 9i64) && in_n == 1u32 {
+        let .Some(ing) = view.ingredient_at(raw, rec.in_off) else { return }
+        if !ing.is_tag && !ing.reusable && !ing.match_meta && ing.remaining_item == 0u64
+            && ing.count == 1i64 && ing.key_or_tag != 0u64 && ing.key_or_tag != out.key
+        {
+            r.rev.push(CompRule { upper: ing.key_or_tag, lower: out.key, rate: out.count.to_u32() })
+        }
+        return
+    }
+    // 4- or 9-input homogeneous compress -> 1.
+    if out.count != 1i64 { return }
+    if in_n != 4u32 && in_n != 9u32 && in_n != 1u32 { return }
+    let first_key: u64 = 0u64
+    let total_cnt: i64 = 0i64
+    let k: u32 = 0u32
+    while k < in_n {
+        let .Some(ing) = view.ingredient_at(raw, rec.in_off + k) else { return }
+        if ing.is_tag || ing.reusable || ing.match_meta || ing.remaining_item != 0u64 { return }
+        if ing.key_or_tag == 0u64 || ing.count <= 0i64 || ing.count > 9i64 { return }
+        if first_key == 0u64 { first_key = ing.key_or_tag }
+        else if ing.key_or_tag != first_key { return }
+        total_cnt += ing.count
+        k += 1u32
+    }
+    if (total_cnt == 4i64 || total_cnt == 9i64) && first_key != out.key {
+        if rec.recipe_type == craft.MRCP_TYPE_SHAPED && total_cnt == 4i64 {
+            if view.recipe_pattern(raw, rec_idx) is .Some(p) {
+                if p.grid_w != 2u8 || p.grid_h != 2u8 { return }
+            }
+        }
+        r.fwd.push(CompRule { upper: out.key, lower: first_key, rate: total_cnt.to_u32() })
+    }
+}
+
+/// Finds the higher (compressed) tier for `item_hash` (custom rules first, then 3x3 before 2x2,
+/// preferring same-namespace candidates just like upstream `CompactingUtil.findUpperTier`).
+@budget(max_heap_allocs: 0)
+pub fn CompTierRegistry.find_upper(r: CompTierRegistry, item_hash: u64, ic: ItemCatalog) -> Option<(u64, u32)> {
+    if item_hash == 0u64 { return .None }
+    let ci: u64 = 0u64
+    while ci < r.custom_rules.len() {
+        let cr: CompRule = r.custom_rules[ci]
+        if cr.lower == item_hash { return .Some((cr.upper, cr.rate)) }
+        ci += 1u64
+    }
+    let ref_ns: u64 = ic.ns_hash.lookup(item_hash) ?? 0u64
+    // Prefer 9 (3x3) before 4 (2x2).
+    let pass: u32 = 0u32
+    while pass < 2u32 {
+        let want_rate: u32 = if pass == 0u32 { 9u32 } else { 4u32 }
+        let first: Option<(u64, u32)> = .None
+        let i: u64 = 0u64
+        while i < r.recipe_rules.len() {
+            let e: CompRule = r.recipe_rules[i]
+            if e.lower == item_hash && e.rate == want_rate {
+                let ens: u64 = ic.ns_hash.lookup(e.upper) ?? 0u64
+                if ref_ns != 0u64 && ens == ref_ns {
+                    return .Some((e.upper, e.rate))
+                }
+                if first.is_none() { first = .Some((e.upper, e.rate)) }
+            }
+            i += 1u64
+        }
+        if first.is_some() { return first }
+        pass += 1u32
+    }
+    .None
+}
+
+/// Finds the lower (uncompressed) tier for `item_hash` (custom rules first, preferring same namespace).
+@budget(max_heap_allocs: 0)
+pub fn CompTierRegistry.find_lower(r: CompTierRegistry, item_hash: u64, ic: ItemCatalog) -> Option<(u64, u32)> {
+    if item_hash == 0u64 { return .None }
+    let ci: u64 = 0u64
+    while ci < r.custom_rules.len() {
+        let cr: CompRule = r.custom_rules[ci]
+        if cr.upper == item_hash { return .Some((cr.lower, cr.rate)) }
+        ci += 1u64
+    }
+    let ref_ns: u64 = ic.ns_hash.lookup(item_hash) ?? 0u64
+    let first: Option<(u64, u32)> = .None
+    let i: u64 = 0u64
+    while i < r.recipe_rules.len() {
+        let e: CompRule = r.recipe_rules[i]
+        if e.upper == item_hash {
+            let ens: u64 = ic.ns_hash.lookup(e.lower) ?? 0u64
+            if ref_ns != 0u64 && ens == ref_ns {
+                return .Some((e.lower, e.rate))
+            }
+            if first.is_none() { first = .Some((e.lower, e.rate)) }
+        }
+        i += 1u64
+    }
+    first
+}
+
+/// Computes the exact upstream `CompactingUtil.setup(stack, slot)` tier array for
+/// `slot_count` (`2` or `3`). When `slot_in < 0`, rearranges to fill as many tiers
+/// as possible starting at slot `0`. Items with non-zero `meta_id` stay single-tier
+/// so custom components are never stripped by compacting.
+@budget(max_heap_allocs: 0)
+pub fn CompTierRegistry.setup(
+    r: CompTierRegistry,
+    item_hash: u64,
+    meta_id: u32,
+    slot_count: u8,
+    slot_in: i32,
+    ic: ItemCatalog,
+) -> ([CompResult; 3], u8) {
+    let res: [CompResult; 3] = [CompResult.empty(); 3]
+    let n: u64 = if slot_count == 2u8 { 2u64 } else { 3u64 }
+    if item_hash == 0u64 { return (res, 0u8) }
+    let rearrange: bool = slot_in < 0i32
+    let slot: u64 = if slot_in < 0i32 { 0u64 } else if slot_in.to_u64() >= n { n - 1u64 } else { slot_in.to_u64() }
+    res[slot] = CompResult { item_hash: item_hash, meta_id: meta_id, needed: 1i64 }
+    if meta_id != 0u32 {
+        return (res, 1u8)
+    }
+
+    // Walk upward.
+    let i: u64 = slot + 1u64
+    while i < n && !res[i - 1u64].is_empty() {
+        if r.find_upper(res[i - 1u64].item_hash, ic) is .Some((uh, rate)) {
+            let dup: bool = false
+            let k: u64 = 0u64
+            while k < n { if res[k].item_hash == uh { dup = true }; k += 1u64 }
+            if !dup {
+                let needed: i64 = res[i - 1u64].needed * rate.to_i64()
+                res[i] = CompResult { item_hash: uh, meta_id: 0u32, needed: needed }
+            }
+        }
+        i += 1u64
+    }
+
+    // If rearranging, shift upward to make room for lower tiers.
+    if rearrange {
+        while res[n - 1u64].is_empty() && slot + 1u64 < n {
+            let j: u64 = n - 1u64
+            while j > 0u64 {
+                res[j] = res[j - 1u64]
+                j -= 1u64
+            }
+            res[0u64] = CompResult.empty()
+            slot += 1u64
+        }
+    }
+
+    // Walk downward.
+    let d: u64 = slot
+    while d > 0u64 {
+        let cur: u64 = d - 1u64
+        if res[cur + 1u64].is_empty() { break }
+        if r.find_lower(res[cur + 1u64].item_hash, ic) is .Some((lh, rate)) {
+            let dup: bool = false
+            let k: u64 = 0u64
+            while k < n { if res[k].item_hash == lh { dup = true }; k += 1u64 }
+            if !dup {
+                let mult: i64 = rate.to_i64()
+                let j: u64 = cur + 1u64
+                while j < n {
+                    if !res[j].is_empty() {
+                        res[j].needed = res[j].needed * mult
+                    }
+                    j += 1u64
+                }
+                res[cur] = CompResult { item_hash: lh, meta_id: 0u32, needed: 1i64 }
+            }
+        }
+        d -= 1u64
+    }
+
+    // If rearranging, shift downward so populated slots start at index 0.
+    if rearrange {
+        let guard: u64 = 0u64
+        while res[0u64].is_empty() && guard < n {
+            let j: u64 = 0u64
+            while j + 1u64 < n {
+                res[j] = res[j + 1u64]
+                j += 1u64
+            }
+            res[n - 1u64] = CompResult.empty()
+            guard += 1u64
+        }
+    }
+
+    let cfg_cnt: u8 = 0u8
+    let c: u64 = 0u64
+    while c < n {
+        if !res[c].is_empty() { cfg_cnt += 1u8 }
+        c += 1u64
+    }
+    (res, cfg_cnt)
+}

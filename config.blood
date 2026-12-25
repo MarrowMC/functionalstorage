@@ -1,0 +1,308 @@
+namespace functionalstorage
+
+// Complete common (`FunctionalStorageConfig`, 14 options) and client
+// (`FunctionalStorageClientConfig`, 2 options) configuration, plus exact
+// upstream `SizeProvider` calculation math.
+
+/// All 16 Functional Storage configuration options (14 common + 2 client).
+@derive(Copy, Eq)
+pub struct FsConfig {
+    /// `ARMORY_CABINET_SIZE`: armory slot count (default `4096`, min `1`).
+    pub armory_cabinet_size: u32
+    /// `DRAWER_CONTROLLER_LINKING_RANGE`: base linking radius in blocks (default `8`).
+    pub controller_linking_range: i32
+    /// `UPGRADE_TICK`: tick interval for puller/pusher/collector upgrades (default `4`, min `1`).
+    pub upgrade_tick: u32
+    /// `UPGRADE_PULL_ITEMS`: items pulled per operation (default `4`).
+    pub upgrade_pull_items: i32
+    /// `UPGRADE_PULL_FLUID`: fluid mB pulled per operation (default `500`).
+    pub upgrade_pull_fluid: i32
+    /// `UPGRADE_PUSH_ITEMS`: items pushed per operation (default `4`).
+    pub upgrade_push_items: i32
+    /// `UPGRADE_PUSH_FLUID`: fluid mB pushed per operation (default `500`).
+    pub upgrade_push_fluid: i32
+    /// `UPGRADE_COLLECTOR_ITEMS`: items collected per operation (default `4`).
+    pub upgrade_collector_items: i32
+    /// `COPPER_MULTIPLIER`: Copper Upgrade multiplier (default `8`).
+    pub copper_multiplier: i32
+    /// `GOLD_MULTIPLIER`: Gold Upgrade multiplier (default `16`).
+    pub gold_multiplier: i32
+    /// `DIAMOND_MULTIPLIER`: Diamond Upgrade multiplier (default `24`).
+    pub diamond_multiplier: i32
+    /// `NETHERITE_MULTIPLIER`: Netherite Upgrade multiplier (default `32`).
+    pub netherite_multiplier: i32
+    /// `FLUID_DIVISOR`: divisor applied to storage upgrade multipliers on fluid drawers (default `2`, min `1`).
+    pub fluid_divisor: i32
+    /// `RANGE_DIVISOR`: divisor applied to storage upgrade multipliers on controller range (default `4`, min `1`).
+    pub range_divisor: i32
+    /// `DRAWER_RENDER_RANGE`: client drawer content render range in blocks (default `16`, min `1`).
+    pub drawer_render_range: i32
+    /// `DRAWER_RENDER_THICKNESS` stored in thousandths (`50..=750`, default `125` = `0.125`).
+    pub drawer_render_thickness_milli: i32
+}
+
+/// Returns default `FsConfig` matching upstream `26.1-1.6.6`.
+@budget(max_heap_allocs: 0)
+pub fn FsConfig.defaults() -> FsConfig {
+    FsConfig {
+        armory_cabinet_size: 4096u32,
+        controller_linking_range: 8i32,
+        upgrade_tick: 4u32,
+        upgrade_pull_items: 4i32,
+        upgrade_pull_fluid: 500i32,
+        upgrade_push_items: 4i32,
+        upgrade_push_fluid: 500i32,
+        upgrade_collector_items: 4i32,
+        copper_multiplier: 8i32,
+        gold_multiplier: 16i32,
+        diamond_multiplier: 24i32,
+        netherite_multiplier: 32i32,
+        fluid_divisor: 2i32,
+        range_divisor: 4i32,
+        drawer_render_range: 16i32,
+        drawer_render_thickness_milli: 125i32,
+    }
+}
+
+/// Returns `drawer_render_thickness` as an `f32` in `[0.05, 0.75]`.
+@budget(max_heap_allocs: 0)
+pub fn FsConfig.render_thickness(c: FsConfig) -> f32 {
+    let m: i32 = cfg_clamp_i32(c.drawer_render_thickness_milli, 50i32, 750i32)
+    m.to_f32() / 1000.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cfg_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Returns a sanitized copy of `c` with all upstream min/max ranges enforced.
+@budget(max_heap_allocs: 0)
+pub fn FsConfig.clamped(c: FsConfig) -> FsConfig {
+    let arm: u32 = if c.armory_cabinet_size < 1u32 {
+        1u32
+    } else if c.armory_cabinet_size > FS_ARMORY_HARD_MAX {
+        FS_ARMORY_HARD_MAX
+    } else {
+        c.armory_cabinet_size
+    }
+    let ut: u32 = if c.upgrade_tick < 1u32 { 1u32 } else if c.upgrade_tick > 1200u32 { 1200u32 } else { c.upgrade_tick }
+    FsConfig {
+        armory_cabinet_size: arm,
+        controller_linking_range: cfg_clamp_i32(c.controller_linking_range, 1i32, 256i32),
+        upgrade_tick: ut,
+        upgrade_pull_items: cfg_clamp_i32(c.upgrade_pull_items, 1i32, 64i32),
+        upgrade_pull_fluid: cfg_clamp_i32(c.upgrade_pull_fluid, 1i32, 1_000_000i32),
+        upgrade_push_items: cfg_clamp_i32(c.upgrade_push_items, 1i32, 64i32),
+        upgrade_push_fluid: cfg_clamp_i32(c.upgrade_push_fluid, 1i32, 1_000_000i32),
+        upgrade_collector_items: cfg_clamp_i32(c.upgrade_collector_items, 1i32, 64i32),
+        copper_multiplier: cfg_clamp_i32(c.copper_multiplier, 1i32, 1_000_000i32),
+        gold_multiplier: cfg_clamp_i32(c.gold_multiplier, 1i32, 1_000_000i32),
+        diamond_multiplier: cfg_clamp_i32(c.diamond_multiplier, 1i32, 1_000_000i32),
+        netherite_multiplier: cfg_clamp_i32(c.netherite_multiplier, 1i32, 1_000_000i32),
+        fluid_divisor: cfg_clamp_i32(c.fluid_divisor, 1i32, 1024i32),
+        range_divisor: cfg_clamp_i32(c.range_divisor, 1i32, 1024i32),
+        drawer_render_range: cfg_clamp_i32(c.drawer_render_range, 1i32, 128i32),
+        drawer_render_thickness_milli: cfg_clamp_i32(c.drawer_render_thickness_milli, 50i32, 750i32),
+    }
+}
+
+priv fn cfg_read_i32(key: str, def: i32, lo: i32, hi: i32) -> i32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    if raw.is_empty() { return def }
+    let t: str = raw.trim()
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => {
+            if v < lo.to_i64() { lo } else if v > hi.to_i64() { hi } else { v.to_i32() }
+        }
+        .None => def,
+    }
+}
+
+priv fn cfg_read_thickness(def_milli: i32) -> i32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get("drawer_render_thickness", "")
+    if raw.is_empty() { return def_milli }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(raw.trim())?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => {
+            if !std.f64.is_finite(v) { return def_milli }
+            let m: i64 = (v * 1000.0f64 + 0.5f64).to_i64()
+            if m < 50i64 { 50i32 } else if m > 750i64 { 750i32 } else { m.to_i32() }
+        }
+        .None => def_milli,
+    }
+}
+
+/// Loads `FsConfig` from Marrow's `Save.cfg_get` store, clamping invalid values.
+pub fn FsConfig.load_from_save() -> FsConfig needs { marrow.Save } {
+    let d: FsConfig = FsConfig.defaults()
+    let c: FsConfig = FsConfig {
+        armory_cabinet_size: cfg_read_i32("armory_cabinet_size", d.armory_cabinet_size.to_i32(), 1i32, FS_ARMORY_HARD_MAX.to_i32()).to_u32(),
+        controller_linking_range: cfg_read_i32("drawer_controller_linking_range", d.controller_linking_range, 1i32, 256i32),
+        upgrade_tick: cfg_read_i32("upgrade_tick", d.upgrade_tick.to_i32(), 1i32, 1200i32).to_u32(),
+        upgrade_pull_items: cfg_read_i32("upgrade_pull_items", d.upgrade_pull_items, 1i32, 64i32),
+        upgrade_pull_fluid: cfg_read_i32("upgrade_pull_fluid", d.upgrade_pull_fluid, 1i32, 1_000_000i32),
+        upgrade_push_items: cfg_read_i32("upgrade_push_items", d.upgrade_push_items, 1i32, 64i32),
+        upgrade_push_fluid: cfg_read_i32("upgrade_push_fluid", d.upgrade_push_fluid, 1i32, 1_000_000i32),
+        upgrade_collector_items: cfg_read_i32("upgrade_collector_items", d.upgrade_collector_items, 1i32, 64i32),
+        copper_multiplier: cfg_read_i32("copper_multiplier", d.copper_multiplier, 1i32, 1_000_000i32),
+        gold_multiplier: cfg_read_i32("gold_multiplier", d.gold_multiplier, 1i32, 1_000_000i32),
+        diamond_multiplier: cfg_read_i32("diamond_multiplier", d.diamond_multiplier, 1i32, 1_000_000i32),
+        netherite_multiplier: cfg_read_i32("netherite_multiplier", d.netherite_multiplier, 1i32, 1_000_000i32),
+        fluid_divisor: cfg_read_i32("fluid_divisor", d.fluid_divisor, 1i32, 1024i32),
+        range_divisor: cfg_read_i32("range_divisor", d.range_divisor, 1i32, 1024i32),
+        drawer_render_range: cfg_read_i32("drawer_render_range", d.drawer_render_range, 1i32, 128i32),
+        drawer_render_thickness_milli: cfg_read_thickness(d.drawer_render_thickness_milli),
+    }
+    c.clamped()
+}
+
+/// Persists all 16 options via `Save.cfg_set`.
+pub fn FsConfig.save_to_save(c: FsConfig) needs { marrow.Save } {
+    let k: FsConfig = c.clamped()
+    marrow.Save.cfg_set("armory_cabinet_size", "${k.armory_cabinet_size}")
+    marrow.Save.cfg_set("drawer_controller_linking_range", "${k.controller_linking_range}")
+    marrow.Save.cfg_set("upgrade_tick", "${k.upgrade_tick}")
+    marrow.Save.cfg_set("upgrade_pull_items", "${k.upgrade_pull_items}")
+    marrow.Save.cfg_set("upgrade_pull_fluid", "${k.upgrade_pull_fluid}")
+    marrow.Save.cfg_set("upgrade_push_items", "${k.upgrade_push_items}")
+    marrow.Save.cfg_set("upgrade_push_fluid", "${k.upgrade_push_fluid}")
+    marrow.Save.cfg_set("upgrade_collector_items", "${k.upgrade_collector_items}")
+    marrow.Save.cfg_set("copper_multiplier", "${k.copper_multiplier}")
+    marrow.Save.cfg_set("gold_multiplier", "${k.gold_multiplier}")
+    marrow.Save.cfg_set("diamond_multiplier", "${k.diamond_multiplier}")
+    marrow.Save.cfg_set("netherite_multiplier", "${k.netherite_multiplier}")
+    marrow.Save.cfg_set("fluid_divisor", "${k.fluid_divisor}")
+    marrow.Save.cfg_set("range_divisor", "${k.range_divisor}")
+    marrow.Save.cfg_set("drawer_render_range", "${k.drawer_render_range}")
+    let m: i32 = k.drawer_render_thickness_milli
+    let whole: i32 = m / 1000i32
+    let frac: i32 = m % 1000i32
+    let ts: str = if frac < 10i32 {
+        "${whole}.00${frac}"
+    } else if frac < 100i32 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+    marrow.Save.cfg_set("drawer_render_thickness", ts)
+}
+
+/// Returns the raw item-storage multiplier for a storage upgrade (matches `getLevelMult`).
+@budget(max_heap_allocs: 0)
+pub fn FsConfig.upgrade_item_factor(c: FsConfig, k: UpgradeKind) -> f64 {
+    match k {
+        .Copper => c.copper_multiplier.to_f64(),
+        .Gold => c.gold_multiplier.to_f64(),
+        .Diamond => c.diamond_multiplier.to_f64(),
+        .Netherite => c.netherite_multiplier.to_f64(),
+        .MaxStorage => FS_I32_MAX.to_f64(),
+        _ => 1.0f64,
+    }
+}
+
+/// Returns the fluid-storage multiplier for a storage upgrade (`level / FLUID_DIVISOR`).
+@budget(max_heap_allocs: 0)
+pub fn FsConfig.upgrade_fluid_factor(c: FsConfig, k: UpgradeKind) -> f64 {
+    if !upgrade_has_range_modifier(k) { return 1.0f64 }
+    let div: f64 = if c.fluid_divisor < 1i32 { 1.0f64 } else { c.fluid_divisor.to_f64() }
+    c.upgrade_item_factor(k) / div
+}
+
+/// Returns the controller-range multiplier for a storage upgrade (`level / RANGE_DIVISOR`).
+@budget(max_heap_allocs: 0)
+pub fn FsConfig.upgrade_range_factor(c: FsConfig, k: UpgradeKind) -> f64 {
+    if !upgrade_has_range_modifier(k) { return 1.0f64 }
+    let div: f64 = if c.range_divisor < 1i32 { 1.0f64 } else { c.range_divisor.to_f64() }
+    c.upgrade_item_factor(k) / div
+}
+
+/// Which `SizeProvider` axis is being calculated.
+@derive(Copy, Eq)
+pub enum SizeAxis {
+    /// `ITEM_STORAGE_MODIFIER`.
+    Item
+    /// `FLUID_STORAGE_MODIFIER`.
+    Fluid
+    /// `CONTROLLER_RANGE_MODIFIER`.
+    Range
+}
+
+/// Computes `SizeProvider.calculateAsFactor` with an optional single-slot replacement
+/// (`replace_slot < 0` means no replacement). Clamped to avoid `f64` overflow/NaN.
+@budget(max_heap_allocs: 0)
+pub fn calc_size_factor(
+    cfg: FsConfig,
+    axis: SizeAxis,
+    base_in: i64,
+    upgrades: [UpgradeSlot; 4],
+    slot_count: u8,
+    replace_slot: i32,
+    replacement: UpgradeKind,
+) -> f64 {
+    let base: f64 = if base_in < 0i64 { 0.0f64 } else { base_in.to_f64() }
+    let factor: f64 = 1.0f64
+    let cap: f64 = FS_I32_MAX.to_f64()
+    let n: u64 = if slot_count > 4u8 { 4u64 } else { slot_count.to_u64() }
+    let i: u64 = 0u64
+    while i < n {
+        let k: UpgradeKind = if replace_slot >= 0i32 && i == replace_slot.to_u64() {
+            replacement
+        } else {
+            upgrades[i].kind
+        }
+        if k == .IronDowngrade {
+            if axis == .Item || axis == .Fluid {
+                base = 1.0f64
+            }
+        } else if upgrade_has_range_modifier(k) {
+            let f: f64 = match axis {
+                .Item => cfg.upgrade_item_factor(k),
+                .Fluid => cfg.upgrade_fluid_factor(k),
+                .Range => cfg.upgrade_range_factor(k),
+            }
+            if f >= cap || factor >= cap {
+                factor = cap
+            } else {
+                factor = factor * f
+                if factor > cap { factor = cap }
+            }
+        }
+        i += 1u64
+    }
+    let res: f64 = base * factor
+    if !std.f64.is_finite(res) || res >= cap {
+        return cap
+    }
+    if res <= 0.0f64 {
+        return 0.0f64
+    }
+    // Match upstream `Math.floor(result * 100) / 100` safely when within i64 range.
+    if res < 1_000_000_000.0f64 {
+        let h: i64 = (res * 100.0f64).to_i64()
+        h.to_f64() / 100.0f64
+    } else {
+        res
+    }
+}
+
+/// Safely computes `min(FS_I32_MAX, floor(a * b))` for non-negative values.
+@budget(max_heap_allocs: 0)
+pub fn clamp_floor_mul_i32(a: f64, b: f64) -> i64 {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) { return FS_I32_MAX }
+    if a <= 0.0f64 || b <= 0.0f64 { return 0i64 }
+    let cap: f64 = FS_I32_MAX.to_f64()
+    if a >= cap || b >= cap {
+        let p: f64 = a * b
+        if !std.f64.is_finite(p) || p >= cap { return FS_I32_MAX }
+        return p.to_i64()
+    }
+    let p: f64 = a * b
+    if !std.f64.is_finite(p) || p >= cap { FS_I32_MAX } else { p.to_i64() }
+}

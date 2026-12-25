@@ -1,0 +1,421 @@
+namespace functionalstorage
+
+// Exact 24-way (4 horizontal + 4 UP + 4 DOWN) orientation basis, unit quaternion,
+// local-to-world transform, sub-quadrant front-face hit detection, and relative
+// direction helpers matching upstream Functional Storage blockstates and renderers.
+
+/// Right-handed orthonormal basis `(right, up, normal)` for a drawer's front face.
+@derive(Copy, Eq)
+pub struct FaceBasis {
+    /// Viewer's right unit vector when looking at the front face (`+u`).
+    pub right: [f64; 3]
+    /// Viewer's up unit vector when looking at the front face (`+v`).
+    pub up: [f64; 3]
+    /// Outward unit normal of the front face (`-d`).
+    pub normal: [f64; 3]
+}
+
+/// Returns the `(dx, dy, dz)` unit step for `content.FACE_*` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn face_step(face: u8) -> (i32, i32, i32) {
+    match face {
+        0u8 => (0i32, -1i32, 0i32),
+        1u8 => (0i32, 1i32, 0i32),
+        2u8 => (0i32, 0i32, -1i32),
+        3u8 => (0i32, 0i32, 1i32),
+        4u8 => (-1i32, 0i32, 0i32),
+        5u8 => (1i32, 0i32, 0i32),
+        _ => (0i32, 0i32, 0i32),
+    }
+}
+
+/// Steps `pos` one block in direction `face` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn coord_step(pos: BlockCoord, face: u8) -> BlockCoord {
+    let (dx, dy, dz): (i32, i32, i32) = face_step(face)
+    BlockCoord.new(pos.dim, pos.x + dx, pos.y + dy, pos.z + dz)
+}
+
+/// Returns the opposite `content.FACE_*` direction (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn face_opposite(face: u8) -> u8 {
+    match face {
+        0u8 => 1u8,
+        1u8 => 0u8,
+        2u8 => 3u8,
+        3u8 => 2u8,
+        4u8 => 5u8,
+        5u8 => 4u8,
+        _ => 2u8,
+    }
+}
+
+/// Returns the clockwise horizontal direction (`N->E->S->W->N`).
+@budget(max_heap_allocs: 0)
+pub fn horiz_cw(face: u8) -> u8 {
+    match face {
+        2u8 => 5u8,
+        5u8 => 3u8,
+        3u8 => 4u8,
+        4u8 => 2u8,
+        _ => 5u8,
+    }
+}
+
+/// Returns the counter-clockwise horizontal direction (`N->W->S->E->N`).
+@budget(max_heap_allocs: 0)
+pub fn horiz_ccw(face: u8) -> u8 {
+    match face {
+        2u8 => 4u8,
+        4u8 => 3u8,
+        3u8 => 5u8,
+        5u8 => 2u8,
+        _ => 4u8,
+    }
+}
+
+/// Returns `true` when `face` is a valid 6-way direction (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_face(face: u8) -> bool {
+    face <= 5u8
+}
+
+/// Returns `true` when `face` is a horizontal cardinal direction (`2..=5`).
+@budget(max_heap_allocs: 0)
+pub fn is_horiz_face(face: u8) -> bool {
+    face >= 2u8 && face <= 5u8
+}
+
+/// Returns the lowercase Minecraft property string for `face` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn face_name(face: u8) -> str {
+    match face {
+        0u8 => "down",
+        1u8 => "up",
+        2u8 => "north",
+        3u8 => "south",
+        4u8 => "west",
+        5u8 => "east",
+        _ => "north",
+    }
+}
+
+/// Returns the capitalized English direction name for `face` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn face_title(face: u8) -> str {
+    match face {
+        0u8 => "Down",
+        1u8 => "Up",
+        2u8 => "North",
+        3u8 => "South",
+        4u8 => "West",
+        5u8 => "East",
+        _ => "North",
+    }
+}
+
+/// Parses a lowercase Minecraft direction name (`down..east`).
+@budget(max_heap_allocs: 0)
+pub fn face_from_name(s: str) -> Option<u8> {
+    if std.bytes.eq(s, "down") { return .Some(0u8) }
+    if std.bytes.eq(s, "up") { return .Some(1u8) }
+    if std.bytes.eq(s, "north") { return .Some(2u8) }
+    if std.bytes.eq(s, "south") { return .Some(3u8) }
+    if std.bytes.eq(s, "west") { return .Some(4u8) }
+    if std.bytes.eq(s, "east") { return .Some(5u8) }
+    .None
+}
+
+/// Converts a Minecraft yaw in degrees (`0=south, 90=west, 180=north, 270=east`)
+/// to the horizontal `content.FACE_*` direction the player is looking toward.
+@budget(max_heap_allocs: 0)
+pub fn horiz_face_from_yaw(yaw_deg: f32) -> u8 {
+    let y: f64 = yaw_deg.to_f64() % 360.0f64
+    let yn: f64 = if y < 0.0f64 { y + 360.0f64 } else { y }
+    let idx: i64 = ((yn + 45.0f64) / 90.0f64).to_i64() % 4i64
+    match idx {
+        0i64 => content.FACE_SOUTH,
+        1i64 => content.FACE_WEST,
+        2i64 => content.FACE_NORTH,
+        _ => content.FACE_EAST,
+    }
+}
+
+/// Computes the canonical `subfacing` roll when a player places a 24-way drawer.
+/// Horizontal front faces use `DOWN`; `UP` uses `horiz_look`; `DOWN` uses `opposite(horiz_look)`.
+@budget(max_heap_allocs: 0)
+pub fn placement_subfacing(front: u8, horiz_look: u8) -> u8 {
+    if front == content.FACE_UP {
+        if is_horiz_face(horiz_look) { horiz_look } else { content.FACE_NORTH }
+    } else if front == content.FACE_DOWN {
+        if is_horiz_face(horiz_look) { face_opposite(horiz_look) } else { content.FACE_SOUTH }
+    } else {
+        content.FACE_DOWN
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn face_vec(face: u8) -> [f64; 3] {
+    let (x, y, z): (i32, i32, i32) = face_step(face)
+    [x.to_f64(), y.to_f64(), z.to_f64()]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+/// Returns the right-handed orthonormal `FaceBasis` for `(facing, subfacing)`.
+/// Matches the converted multipart `blockstates/*.json` rotations exactly.
+@budget(max_heap_allocs: 0)
+pub fn face_basis(facing: u8, subfacing: u8) -> FaceBasis {
+    if facing == content.FACE_UP {
+        let up_dir: u8 = if is_horiz_face(subfacing) { subfacing } else { content.FACE_EAST }
+        let n: [f64; 3] = [0.0f64, 1.0f64, 0.0f64]
+        let u: [f64; 3] = face_vec(up_dir)
+        let r: [f64; 3] = cross3(u, n)
+        return FaceBasis { right: r, up: u, normal: n }
+    }
+    if facing == content.FACE_DOWN {
+        let up_dir: u8 = if is_horiz_face(subfacing) { subfacing } else { content.FACE_WEST }
+        let n: [f64; 3] = [0.0f64, -1.0f64, 0.0f64]
+        let u: [f64; 3] = face_vec(up_dir)
+        let r: [f64; 3] = cross3(u, n)
+        return FaceBasis { right: r, up: u, normal: n }
+    }
+    let f: u8 = if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
+    let n: [f64; 3] = face_vec(f)
+    let u: [f64; 3] = [0.0f64, 1.0f64, 0.0f64]
+    let r: [f64; 3] = cross3(u, n)
+    FaceBasis { right: r, up: u, normal: n }
+}
+
+/// Converts a `FaceBasis` (`+X -> right`, `+Y -> up`, `+Z -> normal`) to a unit
+/// quaternion `[x, y, z, w]` (exact closed-form for all 12 axis-aligned orientations).
+@budget(max_heap_allocs: 0)
+pub fn face_quat(facing: u8, subfacing: u8) -> [f32; 4] {
+    let s: f32 = 0.70710678f32
+    if facing == content.FACE_SOUTH {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    if facing == content.FACE_NORTH {
+        return [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    }
+    if facing == content.FACE_EAST {
+        return [0.0f32, s, 0.0f32, s]
+    }
+    if facing == content.FACE_WEST {
+        return [0.0f32, -s, 0.0f32, s]
+    }
+    // Compose q_y(yaw) * q_x(pitch) using exact axis-aligned quaternions.
+    // For UP (normal=+Y): q_x(-90) = (-s, 0, 0, s) maps +Z->+Y, +Y->-Z (north), +X->+X (east).
+    // For DOWN (normal=-Y): q_x(+90) = (+s, 0, 0, s) maps +Z->-Y, +Y->+Z (south), +X->+X (east).
+    if facing == content.FACE_UP {
+        let up_dir: u8 = if is_horiz_face(subfacing) { subfacing } else { content.FACE_EAST }
+        let qx: [f32; 4] = [-s, 0.0f32, 0.0f32, s]
+        let qy: [f32; 4] = match up_dir {
+            2u8 => [0.0f32, 0.0f32, 0.0f32, 1.0f32], // north: 0
+            3u8 => [0.0f32, 1.0f32, 0.0f32, 0.0f32], // south: 180
+            4u8 => [0.0f32, s, 0.0f32, s],           // west: +90 around +Y maps -Z -> -X
+            _ => [0.0f32, -s, 0.0f32, s],            // east: -90 around +Y maps -Z -> +X
+        }
+        return quat_mul(qy, qx)
+    }
+    if facing == content.FACE_DOWN {
+        let up_dir: u8 = if is_horiz_face(subfacing) { subfacing } else { content.FACE_WEST }
+        let qx: [f32; 4] = [s, 0.0f32, 0.0f32, s]
+        let qy: [f32; 4] = match up_dir {
+            3u8 => [0.0f32, 0.0f32, 0.0f32, 1.0f32], // south: 0
+            2u8 => [0.0f32, 1.0f32, 0.0f32, 0.0f32], // north: 180
+            5u8 => [0.0f32, s, 0.0f32, s],           // east: +90 around +Y maps +Z -> +X
+            _ => [0.0f32, -s, 0.0f32, s],            // west: -90 around +Y maps +Z -> -X
+        }
+        return quat_mul(qy, qx)
+    }
+    [0.0f32, 1.0f32, 0.0f32, 0.0f32]
+}
+
+/// Hamilton product `a * b` of two `[x, y, z, w]` quaternions.
+@budget(max_heap_allocs: 0)
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let ax: f32 = a[0u64]
+    let ay: f32 = a[1u64]
+    let az: f32 = a[2u64]
+    let aw: f32 = a[3u64]
+    let bx: f32 = b[0u64]
+    let by: f32 = b[1u64]
+    let bz: f32 = b[2u64]
+    let bw: f32 = b[3u64]
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// Rotates a 3D vector by unit quaternion `q = [x, y, z, w]`.
+@budget(max_heap_allocs: 0)
+pub fn quat_rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let qx: f32 = q[0u64]
+    let qy: f32 = q[1u64]
+    let qz: f32 = q[2u64]
+    let qw: f32 = q[3u64]
+    let vx: f32 = v[0u64]
+    let vy: f32 = v[1u64]
+    let vz: f32 = v[2u64]
+    let tx: f32 = 2.0f32 * (qy * vz - qz * vy)
+    let ty: f32 = 2.0f32 * (qz * vx - qx * vz)
+    let tz: f32 = 2.0f32 * (qx * vy - qy * vx)
+    [
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+/// Maps drawer-face-local `(u, v, depth)` to world coordinates.
+/// `u`: `0..1` left-to-right, `v`: `0..1` bottom-to-top, `depth`: inward from front plane (`0..1`).
+@budget(max_heap_allocs: 0)
+pub fn local_to_world(
+    pos: BlockCoord,
+    b: FaceBasis,
+    u: f64,
+    v: f64,
+    depth: f64,
+) -> [f64; 3] {
+    let du: f64 = u - 0.5f64
+    let dv: f64 = v - 0.5f64
+    let dn: f64 = 0.5f64 - depth
+    [
+        pos.x.to_f64() + 0.5f64 + b.right[0u64] * du + b.up[0u64] * dv + b.normal[0u64] * dn,
+        pos.y.to_f64() + 0.5f64 + b.right[1u64] * du + b.up[1u64] * dv + b.normal[1u64] * dn,
+        pos.z.to_f64() + 0.5f64 + b.right[2u64] * du + b.up[2u64] * dv + b.normal[2u64] * dn,
+    ]
+}
+
+/// Projects block-local hit coordinates `(hx, hy, hz)` in `[0, 1]` onto `(u, v)`
+/// (`u` left-to-right, `v` bottom-to-top) on the drawer's front face.
+@budget(max_heap_allocs: 0)
+pub fn hit_to_face_uv(facing: u8, subfacing: u8, hx: f32, hy: f32, hz: f32) -> (f64, f64) {
+    let b: FaceBasis = face_basis(facing, subfacing)
+    let dx: f64 = hx.to_f64() - 0.5f64
+    let dy: f64 = hy.to_f64() - 0.5f64
+    let dz: f64 = hz.to_f64() - 0.5f64
+    let u: f64 = 0.5f64 + dx * b.right[0u64] + dy * b.right[1u64] + dz * b.right[2u64]
+    let v: f64 = 0.5f64 + dx * b.up[0u64] + dy * b.up[1u64] + dz * b.up[2u64]
+    (u, v)
+}
+
+/// Computes the hit drawer slot (`0..=3`) or `-1` (non-front face, 1 px outer rim,
+/// or 2 px center divider) matching upstream `DrawerBlock`, `FluidDrawerBlock`,
+/// `CompactingDrawerBlock`, `SimpleCompactingDrawerBlock`, and `EnderDrawerBlock`.
+@budget(max_heap_allocs: 0)
+pub fn face_slot_from_hit(
+    kind: BlockKind,
+    slots: u8,
+    facing: u8,
+    subfacing: u8,
+    hit_face: u8,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+) -> i32 {
+    if !is_valid_face(facing) || hit_face != facing {
+        return -1i32
+    }
+    if !std.f32.is_finite(hx) || !std.f32.is_finite(hy) || !std.f32.is_finite(hz) {
+        return -1i32
+    }
+    let (u, v): (f64, f64) = hit_to_face_uv(facing, subfacing, hx, hy, hz)
+    let lo: f64 = 1.0f64 / 16.0f64
+    let hi: f64 = 15.0f64 / 16.0f64
+    let m_lo: f64 = 7.0f64 / 16.0f64
+    let m_hi: f64 = 9.0f64 / 16.0f64
+    if u < lo || u > hi || v < lo || v > hi {
+        return -1i32
+    }
+    match kind {
+        .EnderDrawer => 0i32,
+        .StandardDrawer => shp_std_slot(slots, u, v, m_lo, m_hi),
+        .FluidDrawer => shp_std_slot(slots, u, v, m_lo, m_hi),
+        .SimpleCompactingDrawer => {
+            // Slot 0 = bottom (lower tier), slot 1 = top (higher tier).
+            if v <= m_lo { 0i32 } else if v >= m_hi { 1i32 } else { -1i32 }
+        }
+        .CompactingDrawer => {
+            // Slot 0 = bottom-right (lowest), slot 1 = bottom-left (mid), slot 2 = top (highest).
+            if v >= m_hi {
+                2i32
+            } else if v <= m_lo {
+                if u >= m_hi { 0i32 } else if u <= m_lo { 1i32 } else { -1i32 }
+            } else {
+                -1i32
+            }
+        }
+        _ => -1i32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn shp_std_slot(slots: u8, u: f64, v: f64, m_lo: f64, m_hi: f64) -> i32 {
+    if slots == 1u8 {
+        return 0i32
+    }
+    if slots == 2u8 {
+        // Slot 0 = top, slot 1 = bottom.
+        if v >= m_hi { return 0i32 }
+        if v <= m_lo { return 1i32 }
+        return -1i32
+    }
+    // 2x2: 0 = top-left, 1 = top-right, 2 = bottom-left, 3 = bottom-right.
+    if v >= m_hi {
+        if u <= m_lo { return 0i32 }
+        if u >= m_hi { return 1i32 }
+        return -1i32
+    }
+    if v <= m_lo {
+        if u <= m_lo { return 2i32 }
+        if u >= m_hi { return 3i32 }
+        return -1i32
+    }
+    -1i32
+}
+
+/// Returns the human-readable relative side name (`Front`, `Back`, `Top`, `Bottom`,
+/// `Left`, `Right`) of `upgrade_dir` relative to a drawer oriented `(facing, subfacing)`.
+@budget(max_heap_allocs: 0)
+pub fn relative_direction_label(facing: u8, subfacing: u8, upgrade_dir: u8) -> str {
+    let b: FaceBasis = face_basis(facing, subfacing)
+    let v: [f64; 3] = face_vec(upgrade_dir)
+    let dn: f64 = v[0u64] * b.normal[0u64] + v[1u64] * b.normal[1u64] + v[2u64] * b.normal[2u64]
+    if dn > 0.5f64 { return "Front" }
+    if dn < -0.5f64 { return "Back" }
+    let du: f64 = v[0u64] * b.up[0u64] + v[1u64] * b.up[1u64] + v[2u64] * b.up[2u64]
+    if du > 0.5f64 { return "Top" }
+    if du < -0.5f64 { return "Bottom" }
+    let dr: f64 = v[0u64] * b.right[0u64] + v[1u64] * b.right[1u64] + v[2u64] * b.right[2u64]
+    if dr > 0.5f64 { return "Right" }
+    "Left"
+}
+
+/// Builds the canonical blockstate string `"functionalstorage:<path>[...]"` for a node.
+pub fn format_block_state_name(block_idx: u32, facing: u8, subfacing: u8, locked: bool) -> str {
+    let sp: BlockSpec = block_spec(block_idx)
+    let p: str = block_path(block_idx)
+    let fnm: str = face_name(if sp.twenty_four_way { facing } else if is_horiz_face(facing) { facing } else { content.FACE_NORTH })
+    if sp.twenty_four_way {
+        let snm: str = face_name(if is_valid_face(subfacing) { subfacing } else { content.FACE_DOWN })
+        let lnm: str = if locked { "true" } else { "false" }
+        return "functionalstorage:${p}[facing=${fnm},locked=${lnm},subfacing=${snm}]"
+    }
+    if block_has_locked_prop(sp) {
+        let lnm: str = if locked { "true" } else { "false" }
+        return "functionalstorage:${p}[facing=${fnm},locked=${lnm}]"
+    }
+    "functionalstorage:${p}[facing=${fnm}]"
+}

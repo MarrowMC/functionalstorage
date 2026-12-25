@@ -1,0 +1,296 @@
+namespace functionalstorage
+
+// Bounded, fail-closed C2S and S2C packet codecs for Functional Storage.
+// Every decoded C2S packet is additionally validated server-side for player
+// dimension, reach (`<= 64.0` dist^2), active session token, and rate limit.
+
+/// Network channel name for Functional Storage packets.
+pub const FS_NET_CHANNEL: str = "functionalstorage:main"
+/// Maximum accepted packet size in bytes.
+pub const FS_NET_MAX_BYTES: u64 = 512u64
+/// Maximum Armory Cabinet search query length in bytes (matches upstream `50`).
+pub const FS_ARMORY_MAX_QUERY_BYTES: u64 = 50u64
+/// Maximum drawer priority (matches upstream 9-digit `EditBox`).
+pub const FS_MAX_PRIORITY: i32 = 999_999_999i32
+
+/// GUI click zone: player 36-slot inventory (`0..=35`).
+pub const ZONE_PLAYER_INV: u8 = 0u8
+/// GUI click zone: drawer/controller storage upgrade slots (`0..=3`).
+pub const ZONE_STORAGE_UPG: u8 = 1u8
+/// GUI click zone: drawer utility upgrade slots (`0..=2`).
+pub const ZONE_UTILITY_UPG: u8 = 2u8
+/// GUI click zone: Armory Cabinet backing slot (`0..cfg.armory_cabinet_size`).
+pub const ZONE_ARMORY_SLOT: u8 = 3u8
+
+/// GUI click action: primary left click.
+pub const CLICK_LEFT: u8 = 0u8
+/// GUI click action: secondary right click.
+pub const CLICK_RIGHT: u8 = 1u8
+/// GUI click action: shift + left click (quick move).
+pub const CLICK_SHIFT_LEFT: u8 = 2u8
+/// GUI click action: hotbar number swap (`arg = 0..=8`).
+pub const CLICK_HOTBAR: u8 = 3u8
+/// GUI click action: drop one (`arg = 0`) or full stack (`arg = 1`).
+pub const CLICK_DROP: u8 = 4u8
+
+priv const PKT_C2S_SCREEN_CLICK: u8 = 1u8
+priv const PKT_C2S_SCREEN_CLOSE: u8 = 2u8
+priv const PKT_C2S_SET_PRIORITY: u8 = 3u8
+priv const PKT_C2S_ARMORY_SCROLL: u8 = 4u8
+priv const PKT_C2S_ARMORY_QUERY: u8 = 5u8
+
+priv const PKT_S2C_FRAME_SYNC: u8 = 101u8
+priv const PKT_S2C_ENDER_SYNC: u8 = 102u8
+
+/// Client-to-server packet variants.
+pub enum FsC2sPacket {
+    /// Slot click inside an open Drawer, Controller, or Armory Cabinet screen.
+    ScreenClick {
+        /// Active session token.
+        pub session_id: u32
+        /// Target `ZONE_*`.
+        pub zone: u8
+        /// Target slot index (supports up to `16383` for Armory Cabinet).
+        pub slot: u16
+        /// `CLICK_*` action.
+        pub action: u8
+        /// Extra argument (hotbar index `0..=8` or drop-all `0/1`).
+        pub arg: u8
+    }
+    /// Request to close the active screen and refund any carried stack.
+    ScreenClose {
+        /// Active session token.
+        pub session_id: u32
+    }
+    /// Updates a drawer's controller priority (`DrawerPriorityMessage`).
+    SetPriority {
+        /// Target block coordinate.
+        pub pos: BlockCoord
+        /// New non-negative priority (`0..=999_999_999`).
+        pub priority: i32
+    }
+    /// Updates the Armory Cabinet scroll row.
+    ArmoryScroll {
+        /// Active session token.
+        pub session_id: u32
+        /// Requested top row.
+        pub row: u16
+    }
+    /// Updates the Armory Cabinet search filter string.
+    ArmoryQuery {
+        /// Active session token.
+        pub session_id: u32
+        /// UTF-8 query (up to 50 bytes).
+        pub query: str
+    }
+}
+
+/// Server-to-client packet variants.
+pub enum FsS2cPacket {
+    /// Syncs one framed block's 3-material override to tracking clients.
+    FrameSync {
+        /// Block coordinate.
+        pub pos: BlockCoord
+        /// Applied `FrameData` (empty clears override).
+        pub frame: FrameData
+    }
+    /// Syncs one Ender Drawer frequency's contents (`EnderDrawerSyncMessage`).
+    EnderSync {
+        /// Frequency string (up to 64 bytes).
+        pub freq: str
+        /// Stored item `xxh64`.
+        pub item_hash: u64
+        /// Stored `meta_id`.
+        pub meta_id: u32
+        /// Stored `max_stack`.
+        pub max_stack: u16
+        /// Stored amount.
+        pub amount: i64
+        /// Locked flag.
+        pub locked: bool
+        /// Void-upgrade flag.
+        pub void_items: bool
+    }
+}
+
+priv fn net_push_coord(mut b: std.bytes.Bytes, p: BlockCoord) {
+    let tmp: [u8; 16] = [0u8; 16]
+    wire.put_i32_le(mut tmp, 0u64, p.dim)
+    wire.put_i32_le(mut tmp, 4u64, p.x)
+    wire.put_i32_le(mut tmp, 8u64, p.y)
+    wire.put_i32_le(mut tmp, 12u64, p.z)
+    b.push_bytes(tmp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn net_read_coord(src: [u8], off: u64) -> BlockCoord {
+    BlockCoord.new(
+        wire.get_i32_le(src, off),
+        wire.get_i32_le(src, off + 4u64),
+        wire.get_i32_le(src, off + 8u64),
+        wire.get_i32_le(src, off + 12u64),
+    )
+}
+
+/// Encodes a `FsC2sPacket` into wire bytes.
+pub fn encode_c2s(pkt: FsC2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    match pkt {
+        .ScreenClick { session_id, zone, slot, action, arg } => {
+            b.push_byte(PKT_C2S_SCREEN_CLICK)
+            b.push_u32_le(session_id)
+            b.push_byte(zone)
+            b.push_u16_le(slot)
+            b.push_byte(action)
+            b.push_byte(arg)
+        }
+        .ScreenClose { session_id } => {
+            b.push_byte(PKT_C2S_SCREEN_CLOSE)
+            b.push_u32_le(session_id)
+        }
+        .SetPriority { pos, priority } => {
+            b.push_byte(PKT_C2S_SET_PRIORITY)
+            net_push_coord(mut b, pos)
+            let p: i32 = if priority < 0i32 { 0i32 } else if priority > FS_MAX_PRIORITY { FS_MAX_PRIORITY } else { priority }
+            b.push_u32_le(p.to_u32())
+        }
+        .ArmoryScroll { session_id, row } => {
+            b.push_byte(PKT_C2S_ARMORY_SCROLL)
+            b.push_u32_le(session_id)
+            b.push_u16_le(row)
+        }
+        .ArmoryQuery { session_id, query } => {
+            b.push_byte(PKT_C2S_ARMORY_QUERY)
+            b.push_u32_le(session_id)
+            let raw: Vec<u8> = std.bytes.of_str(query)
+            let n: u64 = if raw.len() > FS_ARMORY_MAX_QUERY_BYTES { FS_ARMORY_MAX_QUERY_BYTES } else { raw.len() }
+            b.push_byte(n.to_u8())
+            b.push_bytes(raw[0u64..n])
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and strictly bounds-checks a `FsC2sPacket` (returns `.None` on any malformed byte).
+pub fn decode_c2s(src: [u8]) -> Option<FsC2sPacket> {
+    if src.is_empty() || src.len() > FS_NET_MAX_BYTES { return .None }
+    let tag: u8 = src[0u64]
+    if tag == PKT_C2S_SCREEN_CLICK {
+        if src.len() != 10u64 { return .None }
+        let sid: u32 = wire.get_u32_le(src, 1u64)
+        let zone: u8 = src[5u64]
+        let slot: u16 = wire.get_u16_le(src, 6u64)
+        let act: u8 = src[8u64]
+        let arg: u8 = src[9u64]
+        if sid == 0u32 || zone > ZONE_ARMORY_SLOT || act > CLICK_DROP { return .None }
+        if act == CLICK_HOTBAR && arg > 8u8 { return .None }
+        if act == CLICK_DROP && arg > 1u8 { return .None }
+        if zone == ZONE_PLAYER_INV && slot >= 36u16 { return .None }
+        if zone == ZONE_STORAGE_UPG && slot >= 4u16 { return .None }
+        if zone == ZONE_UTILITY_UPG && slot >= 3u16 { return .None }
+        if zone == ZONE_ARMORY_SLOT && slot.to_u32() >= FS_ARMORY_HARD_MAX { return .None }
+        return .Some(.ScreenClick { session_id: sid, zone: zone, slot: slot, action: act, arg: arg })
+    }
+    if tag == PKT_C2S_SCREEN_CLOSE {
+        if src.len() != 5u64 { return .None }
+        let sid: u32 = wire.get_u32_le(src, 1u64)
+        if sid == 0u32 { return .None }
+        return .Some(.ScreenClose { session_id: sid })
+    }
+    if tag == PKT_C2S_SET_PRIORITY {
+        if src.len() != 21u64 { return .None }
+        let pos: BlockCoord = net_read_coord(src, 1u64)
+        let raw_p: i32 = wire.get_i32_le(src, 17u64)
+        if raw_p < 0i32 || raw_p > FS_MAX_PRIORITY { return .None }
+        return .Some(.SetPriority { pos: pos, priority: raw_p })
+    }
+    if tag == PKT_C2S_ARMORY_SCROLL {
+        if src.len() != 7u64 { return .None }
+        let sid: u32 = wire.get_u32_le(src, 1u64)
+        let row: u16 = wire.get_u16_le(src, 5u64)
+        if sid == 0u32 { return .None }
+        return .Some(.ArmoryScroll { session_id: sid, row: row })
+    }
+    if tag == PKT_C2S_ARMORY_QUERY {
+        if src.len() < 6u64 { return .None }
+        let sid: u32 = wire.get_u32_le(src, 1u64)
+        let qlen: u64 = src[5u64].to_u64()
+        if sid == 0u32 || qlen > FS_ARMORY_MAX_QUERY_BYTES || src.len() != 6u64 + qlen { return .None }
+        let q: Option<str> = try { .Some(std.text.from_utf8_slice(src[6u64..(6u64 + qlen)])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(qs) = q else { return .None }
+        return .Some(.ArmoryQuery { session_id: sid, query: move qs })
+    }
+    .None
+}
+
+/// Encodes a `FsS2cPacket` into wire bytes.
+pub fn encode_s2c(pkt: FsS2cPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    match pkt {
+        .FrameSync { pos, frame } => {
+            b.push_byte(PKT_S2C_FRAME_SYNC)
+            net_push_coord(mut b, pos)
+            b.push_u64_le(frame.side_hash)
+            b.push_u64_le(frame.front_hash)
+            b.push_u64_le(frame.divider_hash)
+        }
+        .EnderSync { freq, item_hash, meta_id, max_stack, amount, locked, void_items } => {
+            b.push_byte(PKT_S2C_ENDER_SYNC)
+            let fb: Vec<u8> = std.bytes.of_str(freq)
+            let fl: u64 = if fb.len() > 64u64 { 64u64 } else { fb.len() }
+            b.push_byte(fl.to_u8())
+            b.push_bytes(fb[0u64..fl])
+            b.push_u64_le(item_hash)
+            b.push_u32_le(meta_id)
+            b.push_u16_le(max_stack)
+            b.push_u64_le(amount.to_u64())
+            let flags: u8 = (if locked { 1u8 } else { 0u8 }) | (if void_items { 2u8 } else { 0u8 })
+            b.push_byte(flags)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and strictly bounds-checks a `FsS2cPacket`.
+pub fn decode_s2c(src: [u8]) -> Option<FsS2cPacket> {
+    if src.is_empty() || src.len() > FS_NET_MAX_BYTES { return .None }
+    let tag: u8 = src[0u64]
+    if tag == PKT_S2C_FRAME_SYNC {
+        if src.len() != 41u64 { return .None }
+        let pos: BlockCoord = net_read_coord(src, 1u64)
+        let fd: FrameData = FrameData {
+            side_hash: wire.get_u64_le(src, 17u64),
+            front_hash: wire.get_u64_le(src, 25u64),
+            divider_hash: wire.get_u64_le(src, 33u64),
+        }
+        return .Some(.FrameSync { pos: pos, frame: fd })
+    }
+    if tag == PKT_S2C_ENDER_SYNC {
+        if src.len() < 2u64 { return .None }
+        let fl: u64 = src[1u64].to_u64()
+        if fl == 0u64 || fl > 64u64 || src.len() != 2u64 + fl + 23u64 { return .None }
+        let fopt: Option<str> = try { .Some(std.text.from_utf8_slice(src[2u64..(2u64 + fl)])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(fs) = fopt else { return .None }
+        let o: u64 = 2u64 + fl
+        let ih: u64 = wire.get_u64_le(src, o)
+        let mid: u32 = wire.get_u32_le(src, o + 8u64)
+        let ms: u16 = wire.get_u16_le(src, o + 12u64)
+        let amt: i64 = wire.get_i64_le(src, o + 14u64)
+        let flags: u8 = src[o + 22u64]
+        if amt < 0i64 || amt > FS_I32_MAX || (flags & 0xFCu8) != 0u8 { return .None }
+        return .Some(.EnderSync {
+            freq: move fs,
+            item_hash: ih,
+            meta_id: mid,
+            max_stack: if ms == 0u16 { 64u16 } else { ms },
+            amount: amt,
+            locked: (flags & 1u8) != 0u8,
+            void_items: (flags & 2u8) != 0u8,
+        })
+    }
+    .None
+}

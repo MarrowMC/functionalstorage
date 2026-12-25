@@ -1,0 +1,1348 @@
+namespace functionalstorage
+
+// Canonical identifiers, static specs, core value types, and exact upstream
+// `NumberUtils` formatters for Functional Storage (unofficial Marrow port of
+// Buuz135/FunctionalStorage 26.1-1.6.6, MIT).
+
+/// Resource namespace matching upstream `FunctionalStorage.MOD_ID`.
+pub const FS_NS: str = "functionalstorage"
+/// Creative tab path (`functionalstorage:main`).
+pub const FS_TAB_PATH: str = "main"
+/// Creative tab translation key.
+pub const FS_TAB_TITLE_KEY: str = "itemGroup.functionalstorage"
+/// Creative tab icon item path.
+pub const FS_TAB_ICON_PATH: str = "storage_controller"
+
+/// Total number of registered blocks (and matching block items).
+pub const FS_BLOCK_COUNT: u32 = 52u32
+/// Total number of registered standalone (non-block) items.
+pub const FS_ITEM_COUNT: u32 = 17u32
+/// Total number of wood/frame drawer types (`11` woods + `framed`).
+pub const FS_WOOD_COUNT: u32 = 12u32
+/// Maximum signed 32-bit integer (`Integer.MAX_VALUE`), matching upstream caps.
+pub const FS_I32_MAX: i64 = 2_147_483_647i64
+/// Base storage stacks for a 1x1 drawer (and 1x1 fluid drawer in buckets).
+pub const FS_BASE_X1: i64 = 32i64
+/// Base storage stacks for a 1x2 drawer (and 1x2 fluid drawer in buckets).
+pub const FS_BASE_X2: i64 = 16i64
+/// Base storage stacks for a 2x2 drawer (and 2x2 fluid drawer in buckets).
+pub const FS_BASE_X4: i64 = 8i64
+/// Base multiplier for compacting and simple compacting drawers.
+pub const FS_BASE_COMPACTING: i64 = 8i64
+/// Ender drawer base capacity in 64-stack items (`32 * 64 * 4 = 8192`).
+pub const FS_ENDER_BASE_ITEMS: i64 = 8192i64
+/// Millibuckets per bucket.
+pub const FS_BUCKET_MB: i64 = 1000i64
+/// Millibuckets per water bottle (4 bottles = 1 bucket, exact).
+pub const FS_BOTTLE_MB: i64 = 250i64
+/// Maximum redstone upgrade target slot count (`0..=3`).
+pub const FS_REDSTONE_MAX_SLOT: u8 = 4u8
+/// Maximum supported Armory Cabinet slot count (safety bound for config/codec).
+pub const FS_ARMORY_HARD_MAX: u32 = 16_384u32
+/// Double-click deposit window in server ticks (300 ms = 6 ticks at 20 TPS).
+pub const FS_DOUBLE_CLICK_TICKS: u64 = 6u64
+/// Left-click extraction cooldown in server ticks (matches upstream `removeTicks = 3`).
+pub const FS_REMOVE_COOLDOWN_TICKS: u8 = 3u8
+/// World-save blob key (`xxh64("functionalstorage:world_v1")`).
+pub const FS_SAVE_BLOB_KEY: u64 = 0x4653_5731_0000_0001u64
+/// Maximum world-save blob size (just under Marrow's 16 MiB `BMOD_MAX_RESP_BYTES` vtable cap).
+pub const FS_SAVE_MAX_BYTES: u64 = 16_776_192u64
+
+// Block index constants (0..35 = 12 woods x 3 sizes: [0..11]=1x1, [12..23]=1x2, [24..35]=2x2).
+/// Block index of `fluid_1`.
+pub const BLK_FLUID_1: u32 = 36u32
+/// Block index of `fluid_2`.
+pub const BLK_FLUID_2: u32 = 37u32
+/// Block index of `fluid_4`.
+pub const BLK_FLUID_4: u32 = 38u32
+/// Block index of `framed_fluid_1`.
+pub const BLK_FRAMED_FLUID_1: u32 = 39u32
+/// Block index of `framed_fluid_2`.
+pub const BLK_FRAMED_FLUID_2: u32 = 40u32
+/// Block index of `framed_fluid_4`.
+pub const BLK_FRAMED_FLUID_4: u32 = 41u32
+/// Block index of `compacting_drawer`.
+pub const BLK_COMPACTING: u32 = 42u32
+/// Block index of `compacting_framed_drawer`.
+pub const BLK_FRAMED_COMPACTING: u32 = 43u32
+/// Block index of `simple_compacting_drawer`.
+pub const BLK_SIMPLE_COMPACTING: u32 = 44u32
+/// Block index of `framed_simple_compacting_drawer`.
+pub const BLK_FRAMED_SIMPLE_COMPACTING: u32 = 45u32
+/// Block index of `storage_controller`.
+pub const BLK_CONTROLLER: u32 = 46u32
+/// Block index of `framed_storage_controller`.
+pub const BLK_FRAMED_CONTROLLER: u32 = 47u32
+/// Block index of `controller_extension`.
+pub const BLK_EXTENSION: u32 = 48u32
+/// Block index of `framed_controller_extension`.
+pub const BLK_FRAMED_EXTENSION: u32 = 49u32
+/// Block index of `armory_cabinet`.
+pub const BLK_ARMORY: u32 = 50u32
+/// Block index of `ender_drawer`.
+pub const BLK_ENDER: u32 = 51u32
+
+// Standalone item index constants (0..16).
+/// Item index of `linking_tool`.
+pub const ITM_LINKING_TOOL: u32 = 0u32
+/// Item index of `configuration_tool`.
+pub const ITM_CONFIG_TOOL: u32 = 1u32
+/// Item index of `copper_upgrade`.
+pub const ITM_COPPER_UPGRADE: u32 = 2u32
+/// Item index of `gold_upgrade`.
+pub const ITM_GOLD_UPGRADE: u32 = 3u32
+/// Item index of `diamond_upgrade`.
+pub const ITM_DIAMOND_UPGRADE: u32 = 4u32
+/// Item index of `netherite_upgrade`.
+pub const ITM_NETHERITE_UPGRADE: u32 = 5u32
+/// Item index of `iron_downgrade`.
+pub const ITM_IRON_DOWNGRADE: u32 = 6u32
+/// Item index of `max_storage_upgrade`.
+pub const ITM_MAX_STORAGE_UPGRADE: u32 = 7u32
+/// Item index of `creative_vending_upgrade`.
+pub const ITM_CREATIVE_VENDING: u32 = 8u32
+/// Item index of `collector_upgrade`.
+pub const ITM_COLLECTOR_UPGRADE: u32 = 9u32
+/// Item index of `puller_upgrade`.
+pub const ITM_PULLER_UPGRADE: u32 = 10u32
+/// Item index of `pusher_upgrade`.
+pub const ITM_PUSHER_UPGRADE: u32 = 11u32
+/// Item index of `void_upgrade`.
+pub const ITM_VOID_UPGRADE: u32 = 12u32
+/// Item index of `redstone_upgrade`.
+pub const ITM_REDSTONE_UPGRADE: u32 = 13u32
+/// Item index of `dripping_upgrade`.
+pub const ITM_DRIPPING_UPGRADE: u32 = 14u32
+/// Item index of `water_generator_upgrade`.
+pub const ITM_WATER_GEN_UPGRADE: u32 = 15u32
+/// Item index of `obsidian_upgrade`.
+pub const ITM_OBSIDIAN_UPGRADE: u32 = 16u32
+
+/// Upstream `DrawerWoodType` variants (11 vanilla woods + `Framed`; no bamboo).
+@derive(Copy, Eq)
+pub enum WoodKind {
+    /// Oak planks.
+    Oak
+    /// Spruce planks.
+    Spruce
+    /// Birch planks.
+    Birch
+    /// Jungle planks.
+    Jungle
+    /// Acacia planks.
+    Acacia
+    /// Dark oak planks.
+    DarkOak
+    /// Crimson planks.
+    Crimson
+    /// Warped planks.
+    Warped
+    /// Mangrove planks.
+    Mangrove
+    /// Cherry planks.
+    Cherry
+    /// Pale oak planks.
+    PaleOak
+    /// Custom 3-material framed drawer.
+    Framed
+}
+
+/// Functional category of each of the 52 registered blocks.
+@derive(Copy, Eq)
+pub enum BlockKind {
+    /// Standard 1x1, 1x2, or 2x2 item drawer (wood or framed).
+    StandardDrawer
+    /// 1x1, 1x2, or 2x2 fluid drawer (stone or framed).
+    FluidDrawer
+    /// 3-tier compacting drawer (stone or framed).
+    CompactingDrawer
+    /// 2-tier simple compacting drawer (stone or framed).
+    SimpleCompactingDrawer
+    /// Wireless-linked storage controller (iron or framed).
+    Controller
+    /// Controller access point / extension (iron or framed).
+    ControllerExtension
+    /// 4,096-slot unstackable item armory cabinet.
+    ArmoryCabinet
+    /// Global frequency-shared cross-dimension ender drawer.
+    EnderDrawer
+}
+
+/// Functional category of each of the 15 upgrade items (plus `None`).
+@derive(Copy, Eq)
+pub enum UpgradeKind {
+    /// Empty upgrade slot.
+    None
+    /// Copper storage/range upgrade (level 1, default x8).
+    Copper
+    /// Gold storage/range upgrade (level 2, default x16).
+    Gold
+    /// Diamond storage/range upgrade (level 3, default x24).
+    Diamond
+    /// Netherite storage/range upgrade (level 4, default x32).
+    Netherite
+    /// Iron downgrade (sets base item/fluid storage to 1).
+    IronDowngrade
+    /// Max storage upgrade (level -1, `Integer.MAX_VALUE`).
+    MaxStorage
+    /// Creative vending upgrade (infinite extract, voids matching inserts).
+    CreativeVending
+    /// Collector utility upgrade (picks up item entities and fluid sources).
+    Collector
+    /// Puller utility upgrade (pulls items/fluids from adjacent block).
+    Puller
+    /// Pusher utility upgrade (pushes items/fluids to adjacent block).
+    Pusher
+    /// Void utility upgrade (voids excess matching items/fluids; max 1).
+    Void
+    /// Redstone utility upgrade (emits signal for configured slot `0..=3`).
+    Redstone
+    /// Dripping utility upgrade (generates 20 mB lava every 20 ticks).
+    Dripping
+    /// Water generator utility upgrade (generates 2000 mB water every 1 tick).
+    WaterGenerator
+    /// Obsidian generator utility upgrade (generates 1 obsidian every 300 ticks).
+    Obsidian
+}
+
+/// `LinkingToolItem.LinkingMode`.
+@derive(Copy, Eq)
+pub enum LinkingMode {
+    /// Links or unlinks one drawer per click (`0x00FFFF`).
+    Single
+    /// Links or unlinks all drawers inside a 2-corner AABB (`0x00FF00`).
+    Multiple
+}
+
+/// `LinkingToolItem.ActionMode`.
+@derive(Copy, Eq)
+pub enum ActionMode {
+    /// Adds drawers to the bound controller (`0x2883FA`).
+    Add
+    /// Removes drawers from the bound controller (`0xFA9128`).
+    Remove
+}
+
+/// `ConfigurationToolItem.ConfigurationAction`.
+@derive(Copy, Eq)
+pub enum ConfigAction {
+    /// Toggles drawer lock state (`0x2883FA`).
+    Locking
+    /// Toggles rendered amount numbers (`0xFA9128`).
+    ToggleNumbers
+    /// Toggles rendered item/fluid visuals (`0x64FA28`).
+    ToggleRender
+    /// Toggles rendered mini upgrade icons (`0xA628FA`).
+    ToggleUpgrades
+    /// Cycles fill-level indicator bar mode `0..=3` (`0xFF2828`).
+    Indicator
+}
+
+/// Static descriptor for one of the 52 blocks.
+@derive(Copy, Eq)
+pub struct BlockSpec {
+    /// Block category.
+    pub kind: BlockKind
+    /// Wood variant (meaningful for `StandardDrawer`).
+    pub wood: WoodKind
+    /// Number of drawer slots/tanks (`1`, `2`, `3`, `4`, or `0` for non-drawer).
+    pub slots: u8
+    /// True when the block accepts 3-material framed styling.
+    pub framed: bool
+    /// True when the block uses 24-way (`facing` 6-way + `subfacing` + `locked`).
+    pub twenty_four_way: bool
+    /// Number of storage/range upgrade slots (`0`, `1`, `3`, or `4`).
+    pub storage_upgrade_slots: u8
+    /// Number of utility upgrade slots (`0` or `3`).
+    pub utility_upgrade_slots: u8
+    /// Base size (stacks, buckets, or compacting base multiplier; `0` for controller/armory).
+    pub base_size: i64
+}
+
+/// Static descriptor for one of the 17 standalone items.
+@derive(Copy, Eq)
+pub struct ItemSpec {
+    /// Upgrade kind (`.None` for linking/configuration tools).
+    pub upgrade: UpgradeKind
+    /// Maximum stack size (`1` for tools, `64` for upgrades).
+    pub max_stack: u16
+    /// True when the item always shows an enchantment glint.
+    pub glint: bool
+    /// True when the item is a storage-slot upgrade.
+    pub is_storage_upgrade: bool
+    /// True when the item is a utility-slot upgrade.
+    pub is_utility_upgrade: bool
+}
+
+/// Dimension-qualified integer block coordinate.
+@derive(Copy, Eq, Hash)
+pub struct BlockCoord {
+    /// Dimension ID (`0` overworld, `-1` nether, `1` end, etc.).
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Creates a `BlockCoord`.
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.new(dim: i32, x: i32, y: i32, z: i32) -> BlockCoord {
+    BlockCoord { dim: dim, x: x, y: y, z: z }
+}
+
+/// Returns the squared Euclidean distance between two coordinates in `i64`.
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.dist_sq(a: BlockCoord, b: BlockCoord) -> i64 {
+    let dx: i64 = a.x.to_i64() - b.x.to_i64()
+    let dy: i64 = a.y.to_i64() - b.y.to_i64()
+    let dz: i64 = a.z.to_i64() - b.z.to_i64()
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Returns `true` when `target`'s center lies inside `AABB(origin).inflate(range)`.
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.in_controller_range(origin: BlockCoord, target: BlockCoord, range: f64) -> bool {
+    if origin.dim != target.dim { return false }
+    if range < 0.0f64 { return false }
+    let tx: f64 = target.x.to_f64() + 0.5f64
+    let ty: f64 = target.y.to_f64() + 0.5f64
+    let tz: f64 = target.z.to_f64() + 0.5f64
+    let ox: f64 = origin.x.to_f64()
+    let oy: f64 = origin.y.to_f64()
+    let oz: f64 = origin.z.to_f64()
+    tx >= ox - range && tx < ox + 1.0f64 + range
+        && ty >= oy - range && ty < oy + 1.0f64 + range
+        && tz >= oz - range && tz < oz + 1.0f64 + range
+}
+
+/// Compact item stack representation used across storage, GUI, and crafting.
+@derive(Copy, Eq)
+pub struct FsStack {
+    /// Canonical `xxh64("ns:path")` (`0` when empty).
+    pub item_hash: u64
+    /// Interned `MCP1` component patch ID (`0` when plain).
+    pub meta_id: u32
+    /// Item's maximum stack size (`1..=255`, default `64`).
+    pub max_stack: u16
+    /// Stack quantity (`0` when empty).
+    pub count: i64
+}
+
+/// Returns an empty `FsStack`.
+@budget(max_heap_allocs: 0)
+pub fn FsStack.empty() -> FsStack {
+    FsStack { item_hash: 0u64, meta_id: 0u32, max_stack: 64u16, count: 0i64 }
+}
+
+/// Creates a normalized `FsStack` (collapses zero hash or non-positive count to empty).
+@budget(max_heap_allocs: 0)
+pub fn FsStack.new(item_hash: u64, meta_id: u32, max_stack: u16, count: i64) -> FsStack {
+    if item_hash == 0u64 || count <= 0i64 {
+        return FsStack.empty()
+    }
+    let ms: u16 = if max_stack == 0u16 { 64u16 } else { max_stack }
+    FsStack { item_hash: item_hash, meta_id: meta_id, max_stack: ms, count: count }
+}
+
+/// Returns `true` when `s` holds no items.
+@budget(max_heap_allocs: 0)
+pub fn FsStack.is_empty(s: FsStack) -> bool {
+    s.item_hash == 0u64 || s.count <= 0i64
+}
+
+/// Returns `true` when `a` and `b` share the same item ID and `meta_id`.
+@budget(max_heap_allocs: 0)
+pub fn FsStack.same_item(a: FsStack, b: FsStack) -> bool {
+    !a.is_empty() && a.item_hash == b.item_hash && a.meta_id == b.meta_id
+}
+
+/// Three-material framed-block styling (`side`, `front`, `front_divider`).
+@derive(Copy, Eq)
+pub struct FrameData {
+    /// Outer frame & particle block-item `xxh64` (`0` = default unstyled).
+    pub side_hash: u64
+    /// Inner front face block-item `xxh64` (`0` = default unstyled).
+    pub front_hash: u64
+    /// Front divider block-item `xxh64` (`0` = falls back to `side_hash`).
+    pub divider_hash: u64
+}
+
+/// Returns an unstyled `FrameData`.
+@budget(max_heap_allocs: 0)
+pub fn FrameData.empty() -> FrameData {
+    FrameData { side_hash: 0u64, front_hash: 0u64, divider_hash: 0u64 }
+}
+
+/// Returns `true` when no framed material is set.
+@budget(max_heap_allocs: 0)
+pub fn FrameData.is_empty(f: FrameData) -> bool {
+    f.side_hash == 0u64 && f.front_hash == 0u64 && f.divider_hash == 0u64
+}
+
+/// Returns the effective divider material hash (falls back to `side_hash`).
+@budget(max_heap_allocs: 0)
+pub fn FrameData.effective_divider(f: FrameData) -> u64 {
+    if f.divider_hash != 0u64 { f.divider_hash } else { f.side_hash }
+}
+
+/// Returns the effective front material hash (falls back to `side_hash`).
+@budget(max_heap_allocs: 0)
+pub fn FrameData.effective_front(f: FrameData) -> u64 {
+    if f.front_hash != 0u64 { f.front_hash } else { f.side_hash }
+}
+
+/// Per-drawer display options toggled by `ConfigurationToolItem`.
+@derive(Copy, Eq)
+pub struct DrawerOptions {
+    /// Show item/fluid count labels (default `true`).
+    pub show_numbers: bool
+    /// Show 3D item/fluid renders (default `true`).
+    pub show_render: bool
+    /// Show mini storage upgrade icons (default `true`).
+    pub show_upgrades: bool
+    /// Indicator bar mode: `0` hidden, `1` progress, `2` full-only w/ bg, `3` full-only no bg.
+    pub indicator: u8
+}
+
+/// Returns default `DrawerOptions`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerOptions.defaults() -> DrawerOptions {
+    DrawerOptions { show_numbers: true, show_render: true, show_upgrades: true, indicator: 0u8 }
+}
+
+/// Toggles or advances one `ConfigAction` on `opts` (ignores `.Locking`).
+@budget(max_heap_allocs: 0)
+pub fn DrawerOptions.toggle(mut opts: DrawerOptions, act: ConfigAction) {
+    match act {
+        .Locking => {}
+        .ToggleNumbers => { opts.show_numbers = !opts.show_numbers }
+        .ToggleRender => { opts.show_render = !opts.show_render }
+        .ToggleUpgrades => { opts.show_upgrades = !opts.show_upgrades }
+        .Indicator => { opts.indicator = (opts.indicator + 1u8) % 4u8 }
+    }
+}
+
+/// Copies a single `ConfigAction` value from `src` onto `opts`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerOptions.copy_from(mut opts: DrawerOptions, src: DrawerOptions, act: ConfigAction) {
+    match act {
+        .Locking => {}
+        .ToggleNumbers => { opts.show_numbers = src.show_numbers }
+        .ToggleRender => { opts.show_render = src.show_render }
+        .ToggleUpgrades => { opts.show_upgrades = src.show_upgrades }
+        .Indicator => { opts.indicator = src.indicator }
+    }
+}
+
+/// One installed upgrade slot (storage or utility) with its directional/slot metadata.
+@derive(Copy, Eq)
+pub struct UpgradeSlot {
+    /// Installed upgrade kind (`.None` when empty).
+    pub kind: UpgradeKind
+    /// Direction (`0..=5`, default `2` = `NORTH`) for `Puller`, `Pusher`, `Collector`.
+    pub direction: u8
+    /// Target slot (`0..=3`, default `0`) for `Redstone`.
+    pub target_slot: u8
+}
+
+/// Returns an empty `UpgradeSlot`.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlot.empty() -> UpgradeSlot {
+    UpgradeSlot { kind: .None, direction: content.FACE_NORTH, target_slot: 0u8 }
+}
+
+/// Creates an `UpgradeSlot` with default direction `NORTH` and slot `0`.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlot.of(kind: UpgradeKind) -> UpgradeSlot {
+    UpgradeSlot { kind: kind, direction: content.FACE_NORTH, target_slot: 0u8 }
+}
+
+/// Returns `true` when `u` is empty.
+@budget(max_heap_allocs: 0)
+pub fn UpgradeSlot.is_empty(u: UpgradeSlot) -> bool {
+    u.kind == .None
+}
+
+/// Persistent `MCP1` state of a `linking_tool` item stack.
+pub struct LinkingToolData {
+    /// Current linking mode (`Single` or `Multiple`).
+    pub mode: LinkingMode
+    /// Current action mode (`Add` or `Remove`).
+    pub action: ActionMode
+    /// True when `controller` is bound.
+    pub has_controller: bool
+    /// Bound controller coordinate.
+    pub controller: BlockCoord
+    /// True when `first_pos` is set for `Multiple` mode.
+    pub has_first: bool
+    /// First corner coordinate for `Multiple` mode.
+    pub first_pos: BlockCoord
+    /// Stored Ender Drawer frequency string (empty when not in ender mode).
+    pub ender_freq: str
+    /// True after the first warning when overwriting a non-empty Ender Drawer.
+    pub ender_safety: bool
+}
+
+/// Returns default `LinkingToolData`.
+pub fn LinkingToolData.defaults() -> LinkingToolData {
+    LinkingToolData {
+        mode: .Single,
+        action: .Add,
+        has_controller: false,
+        controller: BlockCoord.new(0i32, 0i32, 0i32, 0i32),
+        has_first: false,
+        first_pos: BlockCoord.new(0i32, 0i32, 0i32, 0i32),
+        ender_freq: "".clone(),
+        ender_safety: false,
+    }
+}
+
+/// Clones a `LinkingToolData`.
+pub fn LinkingToolData.copy_data(d: LinkingToolData) -> LinkingToolData {
+    LinkingToolData {
+        mode: d.mode,
+        action: d.action,
+        has_controller: d.has_controller,
+        controller: d.controller,
+        has_first: d.has_first,
+        first_pos: d.first_pos,
+        ender_freq: d.ender_freq.clone(),
+        ender_safety: d.ender_safety,
+    }
+}
+
+/// Computes the 3 `custom_model_data.colors` RGB values (layers 1, 2, 3) for `linking_tool`.
+@budget(max_heap_allocs: 0)
+pub fn linking_tool_colors(d: LinkingToolData) -> [u32; 3] {
+    if !d.ender_freq.is_empty() {
+        return [0x2C9658u32, 0x2C9658u32, 0x2C9658u32]
+    }
+    let c1: u32 = match d.mode {
+        .Single => 0x00FFFFu32,
+        .Multiple => 0x00FF00u32,
+    }
+    let c2: u32 = match d.action {
+        .Add => 0x2883FAu32,
+        .Remove => 0xFA9128u32,
+    }
+    let c3: u32 = if d.has_controller { 0xFF0000u32 } else { 0xFFFFFFu32 }
+    [c1, c2, c3]
+}
+
+/// Returns the 24-bit RGB color for a `ConfigAction`.
+@budget(max_heap_allocs: 0)
+pub fn config_action_rgb(act: ConfigAction) -> u32 {
+    match act {
+        .Locking => 0x2883FAu32,
+        .ToggleNumbers => 0xFA9128u32,
+        .ToggleRender => 0x64FA28u32,
+        .ToggleUpgrades => 0xA628FAu32,
+        .Indicator => 0xFF2828u32,
+    }
+}
+
+/// Returns the next `ConfigAction` when cycling with Sneak + Right Click in air.
+@budget(max_heap_allocs: 0)
+pub fn config_action_next(act: ConfigAction) -> ConfigAction {
+    match act {
+        .Locking => .ToggleNumbers,
+        .ToggleNumbers => .ToggleRender,
+        .ToggleRender => .ToggleUpgrades,
+        .ToggleUpgrades => .Indicator,
+        .Indicator => .Locking,
+    }
+}
+
+/// Converts `ConfigAction` to its compact `u8` tag (`0..=4`).
+@budget(max_heap_allocs: 0)
+pub fn config_action_to_u8(act: ConfigAction) -> u8 {
+    match act {
+        .Locking => 0u8,
+        .ToggleNumbers => 1u8,
+        .ToggleRender => 2u8,
+        .ToggleUpgrades => 3u8,
+        .Indicator => 4u8,
+    }
+}
+
+/// Converts a `u8` tag (`0..=4`) to `ConfigAction` (defaults to `.Locking`).
+@budget(max_heap_allocs: 0)
+pub fn config_action_from_u8(v: u8) -> ConfigAction {
+    match v {
+        1u8 => .ToggleNumbers,
+        2u8 => .ToggleRender,
+        3u8 => .ToggleUpgrades,
+        4u8 => .Indicator,
+        _ => .Locking,
+    }
+}
+
+/// Returns the human-readable English label for a `ConfigAction`.
+@budget(max_heap_allocs: 0)
+pub fn config_action_label(act: ConfigAction) -> str {
+    match act {
+        .Locking => "Locking",
+        .ToggleNumbers => "Hide/Show Amounts",
+        .ToggleRender => "Hide/Show Item/Fluid Renders",
+        .ToggleUpgrades => "Hide/Show Upgrade Renders",
+        .Indicator => "Swap indicator modes",
+    }
+}
+
+/// Returns the human-readable English label for an indicator mode (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn indicator_mode_label(mode: u8) -> str {
+    match mode {
+        1u8 => "Show progress bar",
+        2u8 => "Show progress bar only when full",
+        3u8 => "Show progress bar only when full without background",
+        _ => "Hidden",
+    }
+}
+
+/// Converts `UpgradeKind` to its compact `u8` tag (`0..=15`).
+@budget(max_heap_allocs: 0)
+pub fn upgrade_to_u8(k: UpgradeKind) -> u8 {
+    match k {
+        .None => 0u8,
+        .Copper => 1u8,
+        .Gold => 2u8,
+        .Diamond => 3u8,
+        .Netherite => 4u8,
+        .IronDowngrade => 5u8,
+        .MaxStorage => 6u8,
+        .CreativeVending => 7u8,
+        .Collector => 8u8,
+        .Puller => 9u8,
+        .Pusher => 10u8,
+        .Void => 11u8,
+        .Redstone => 12u8,
+        .Dripping => 13u8,
+        .WaterGenerator => 14u8,
+        .Obsidian => 15u8,
+    }
+}
+
+/// Converts a `u8` tag (`0..=15`) to `UpgradeKind` (`.None` on unknown).
+@budget(max_heap_allocs: 0)
+pub fn upgrade_from_u8(v: u8) -> UpgradeKind {
+    match v {
+        1u8 => .Copper,
+        2u8 => .Gold,
+        3u8 => .Diamond,
+        4u8 => .Netherite,
+        5u8 => .IronDowngrade,
+        6u8 => .MaxStorage,
+        7u8 => .CreativeVending,
+        8u8 => .Collector,
+        9u8 => .Puller,
+        10u8 => .Pusher,
+        11u8 => .Void,
+        12u8 => .Redstone,
+        13u8 => .Dripping,
+        14u8 => .WaterGenerator,
+        15u8 => .Obsidian,
+        _ => .None,
+    }
+}
+
+/// Returns the standalone item index (`2..=16`) for a non-`.None` `UpgradeKind`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_item_idx(k: UpgradeKind) -> Option<u32> {
+    let v: u8 = upgrade_to_u8(k)
+    if v == 0u8 { .None } else { .Some(v.to_u32() + 1u32) }
+}
+
+/// Returns `true` when `k` is a directional utility upgrade (`Puller`, `Pusher`, `Collector`).
+@budget(max_heap_allocs: 0)
+pub fn upgrade_is_directional(k: UpgradeKind) -> bool {
+    k == .Puller || k == .Pusher || k == .Collector
+}
+
+/// Returns `true` when `k` belongs in a storage upgrade slot.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_is_storage(k: UpgradeKind) -> bool {
+    match k {
+        .Copper => true,
+        .Gold => true,
+        .Diamond => true,
+        .Netherite => true,
+        .IronDowngrade => true,
+        .MaxStorage => true,
+        .CreativeVending => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `k` carries a `CONTROLLER_RANGE_MODIFIER`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_has_range_modifier(k: UpgradeKind) -> bool {
+    match k {
+        .Copper => true,
+        .Gold => true,
+        .Diamond => true,
+        .Netherite => true,
+        .MaxStorage => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `k` carries an item/fluid `SizeProvider` modifier.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_has_size_modifier(k: UpgradeKind) -> bool {
+    upgrade_has_range_modifier(k) || k == .IronDowngrade
+}
+
+/// Returns `true` when `k` belongs in a utility upgrade slot.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_is_utility(k: UpgradeKind) -> bool {
+    match k {
+        .Collector => true,
+        .Puller => true,
+        .Pusher => true,
+        .Void => true,
+        .Redstone => true,
+        .Dripping => true,
+        .WaterGenerator => true,
+        .Obsidian => true,
+        _ => false,
+    }
+}
+
+/// Returns the `WoodKind` for index `0..=11`.
+@budget(max_heap_allocs: 0)
+pub fn wood_from_idx(idx: u32) -> WoodKind {
+    match idx {
+        0u32 => .Oak,
+        1u32 => .Spruce,
+        2u32 => .Birch,
+        3u32 => .Jungle,
+        4u32 => .Acacia,
+        5u32 => .DarkOak,
+        6u32 => .Crimson,
+        7u32 => .Warped,
+        8u32 => .Mangrove,
+        9u32 => .Cherry,
+        10u32 => .PaleOak,
+        _ => .Framed,
+    }
+}
+
+/// Returns the lowercase registry name prefix for `w`.
+@budget(max_heap_allocs: 0)
+pub fn wood_name(w: WoodKind) -> str {
+    match w {
+        .Oak => "oak",
+        .Spruce => "spruce",
+        .Birch => "birch",
+        .Jungle => "jungle",
+        .Acacia => "acacia",
+        .DarkOak => "dark_oak",
+        .Crimson => "crimson",
+        .Warped => "warped",
+        .Mangrove => "mangrove",
+        .Cherry => "cherry",
+        .PaleOak => "pale_oak",
+        .Framed => "framed",
+    }
+}
+
+/// Returns the English display name prefix for `w`.
+@budget(max_heap_allocs: 0)
+pub fn wood_title(w: WoodKind) -> str {
+    match w {
+        .Oak => "Oak",
+        .Spruce => "Spruce",
+        .Birch => "Birch",
+        .Jungle => "Jungle",
+        .Acacia => "Acacia",
+        .DarkOak => "Dark Oak",
+        .Crimson => "Crimson",
+        .Warped => "Warped",
+        .Mangrove => "Mangrove",
+        .Cherry => "Cherry",
+        .PaleOak => "Pale Oak",
+        .Framed => "Framed",
+    }
+}
+
+/// Returns the `BlockSpec` for block index `0..52`.
+@budget(max_heap_allocs: 0)
+pub fn block_spec(idx: u32) -> BlockSpec {
+    if idx < 36u32 {
+        let tier: u32 = idx / 12u32
+        let wi: u32 = idx % 12u32
+        let w: WoodKind = wood_from_idx(wi)
+        let (slots, base): (u8, i64) = match tier {
+            0u32 => (1u8, FS_BASE_X1),
+            1u32 => (2u8, FS_BASE_X2),
+            _ => (4u8, FS_BASE_X4),
+        }
+        return BlockSpec {
+            kind: .StandardDrawer,
+            wood: w,
+            slots: slots,
+            framed: w == .Framed,
+            twenty_four_way: true,
+            storage_upgrade_slots: 4u8,
+            utility_upgrade_slots: 3u8,
+            base_size: base,
+        }
+    }
+    match idx {
+        36u32 => BlockSpec { kind: .FluidDrawer, wood: .Oak, slots: 1u8, framed: false, twenty_four_way: true, storage_upgrade_slots: 4u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_X1 },
+        37u32 => BlockSpec { kind: .FluidDrawer, wood: .Oak, slots: 2u8, framed: false, twenty_four_way: true, storage_upgrade_slots: 4u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_X2 },
+        38u32 => BlockSpec { kind: .FluidDrawer, wood: .Oak, slots: 4u8, framed: false, twenty_four_way: true, storage_upgrade_slots: 4u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_X4 },
+        39u32 => BlockSpec { kind: .FluidDrawer, wood: .Framed, slots: 1u8, framed: true, twenty_four_way: true, storage_upgrade_slots: 4u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_X1 },
+        40u32 => BlockSpec { kind: .FluidDrawer, wood: .Framed, slots: 2u8, framed: true, twenty_four_way: true, storage_upgrade_slots: 4u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_X2 },
+        41u32 => BlockSpec { kind: .FluidDrawer, wood: .Framed, slots: 4u8, framed: true, twenty_four_way: true, storage_upgrade_slots: 4u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_X4 },
+        42u32 => BlockSpec { kind: .CompactingDrawer, wood: .Oak, slots: 3u8, framed: false, twenty_four_way: true, storage_upgrade_slots: 3u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_COMPACTING },
+        43u32 => BlockSpec { kind: .CompactingDrawer, wood: .Framed, slots: 3u8, framed: true, twenty_four_way: true, storage_upgrade_slots: 3u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_COMPACTING },
+        44u32 => BlockSpec { kind: .SimpleCompactingDrawer, wood: .Oak, slots: 2u8, framed: false, twenty_four_way: true, storage_upgrade_slots: 3u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_COMPACTING },
+        45u32 => BlockSpec { kind: .SimpleCompactingDrawer, wood: .Framed, slots: 2u8, framed: true, twenty_four_way: true, storage_upgrade_slots: 3u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_COMPACTING },
+        46u32 => BlockSpec { kind: .Controller, wood: .Oak, slots: 0u8, framed: false, twenty_four_way: false, storage_upgrade_slots: 4u8, utility_upgrade_slots: 0u8, base_size: 0i64 },
+        47u32 => BlockSpec { kind: .Controller, wood: .Framed, slots: 0u8, framed: true, twenty_four_way: false, storage_upgrade_slots: 4u8, utility_upgrade_slots: 0u8, base_size: 0i64 },
+        48u32 => BlockSpec { kind: .ControllerExtension, wood: .Oak, slots: 0u8, framed: false, twenty_four_way: false, storage_upgrade_slots: 1u8, utility_upgrade_slots: 0u8, base_size: 0i64 },
+        49u32 => BlockSpec { kind: .ControllerExtension, wood: .Framed, slots: 0u8, framed: true, twenty_four_way: false, storage_upgrade_slots: 1u8, utility_upgrade_slots: 0u8, base_size: 0i64 },
+        50u32 => BlockSpec { kind: .ArmoryCabinet, wood: .Oak, slots: 0u8, framed: false, twenty_four_way: false, storage_upgrade_slots: 0u8, utility_upgrade_slots: 0u8, base_size: 0i64 },
+        _ => BlockSpec { kind: .EnderDrawer, wood: .Oak, slots: 1u8, framed: false, twenty_four_way: true, storage_upgrade_slots: 0u8, utility_upgrade_slots: 3u8, base_size: FS_BASE_X1 },
+    }
+}
+
+/// Returns `true` when `sp` is a `Drawer` subclass (standard, fluid, compacting, simple, ender).
+@budget(max_heap_allocs: 0)
+pub fn block_is_drawer(sp: BlockSpec) -> bool {
+    match sp.kind {
+        .StandardDrawer => true,
+        .FluidDrawer => true,
+        .CompactingDrawer => true,
+        .SimpleCompactingDrawer => true,
+        .EnderDrawer => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `sp` is an item-storing drawer (excludes fluid/controller/armory).
+@budget(max_heap_allocs: 0)
+pub fn block_is_item_drawer(sp: BlockSpec) -> bool {
+    match sp.kind {
+        .StandardDrawer => true,
+        .CompactingDrawer => true,
+        .SimpleCompactingDrawer => true,
+        .EnderDrawer => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `sp` is a `ControllableDrawerTile` (linkable to a controller).
+@budget(max_heap_allocs: 0)
+pub fn block_is_linkable(sp: BlockSpec) -> bool {
+    block_is_drawer(sp) || sp.kind == .ControllerExtension
+}
+
+/// Returns `true` when `sp` has the `locked` blockstate property.
+@budget(max_heap_allocs: 0)
+pub fn block_has_locked_prop(sp: BlockSpec) -> bool {
+    sp.kind != .ArmoryCabinet
+}
+
+/// Returns the registry path (without `functionalstorage:`) for block index `0..52`.
+pub fn block_path(idx: u32) -> str {
+    if idx < 36u32 {
+        let tier: u32 = idx / 12u32
+        let wn: str = wood_name(wood_from_idx(idx % 12u32))
+        let suf: str = match tier {
+            0u32 => "1",
+            1u32 => "2",
+            _ => "4",
+        }
+        return "${wn}_${suf}"
+    }
+    match idx {
+        36u32 => "fluid_1".clone(),
+        37u32 => "fluid_2".clone(),
+        38u32 => "fluid_4".clone(),
+        39u32 => "framed_fluid_1".clone(),
+        40u32 => "framed_fluid_2".clone(),
+        41u32 => "framed_fluid_4".clone(),
+        42u32 => "compacting_drawer".clone(),
+        43u32 => "compacting_framed_drawer".clone(),
+        44u32 => "simple_compacting_drawer".clone(),
+        45u32 => "framed_simple_compacting_drawer".clone(),
+        46u32 => "storage_controller".clone(),
+        47u32 => "framed_storage_controller".clone(),
+        48u32 => "controller_extension".clone(),
+        49u32 => "framed_controller_extension".clone(),
+        50u32 => "armory_cabinet".clone(),
+        _ => "ender_drawer".clone(),
+    }
+}
+
+/// Returns the English GUI title for block index `0..52`.
+pub fn block_gui_title(idx: u32) -> str {
+    let sp: BlockSpec = block_spec(idx)
+    match sp.kind {
+        .StandardDrawer => {
+            let wt: str = wood_title(sp.wood)
+            let dim: str = if sp.slots == 1u8 { "1x1" } else if sp.slots == 2u8 { "1x2" } else { "2x2" }
+            "${wt} Drawer (${dim})"
+        }
+        .FluidDrawer => {
+            let dim: str = if sp.slots == 1u8 { "1x1" } else if sp.slots == 2u8 { "1x2" } else { "2x2" }
+            if sp.framed { "Framed Fluid (${dim})".clone() } else { "Fluid Drawer (${dim})".clone() }
+        }
+        .CompactingDrawer => if sp.framed { "Framed Compacting".clone() } else { "Compacting Drawer".clone() },
+        .SimpleCompactingDrawer => if sp.framed { "Framed Simple Comp.".clone() } else { "Simple Compacting".clone() },
+        .Controller => if sp.framed { "Framed Controller".clone() } else { "Storage Controller".clone() },
+        .ControllerExtension => if sp.framed { "Framed Access Point".clone() } else { "Controller Access Point".clone() },
+        .ArmoryCabinet => "Armory Cabinet".clone(),
+        .EnderDrawer => "Ender Drawer".clone(),
+    }
+}
+
+/// Returns the `Ui.sprite` alias for the 48x48 GUI front preview of block `idx`.
+pub fn block_gui_front_sprite(idx: u32) -> str {
+    let sp: BlockSpec = block_spec(idx)
+    match sp.kind {
+        .StandardDrawer => {
+            let wn: str = wood_name(sp.wood)
+            "functionalstorage:drawer_front/${wn}_front_${sp.slots}"
+        }
+        .FluidDrawer => {
+            if sp.slots == 2u8 {
+                "functionalstorage:drawer_front/fluid_front_2".clone()
+            } else if sp.slots == 4u8 {
+                "functionalstorage:drawer_front/fluid_front_4".clone()
+            } else {
+                "functionalstorage:drawer_front/fluid_front".clone()
+            }
+        }
+        .CompactingDrawer => if sp.framed {
+            "functionalstorage:drawer_front/framed_front_compacting".clone()
+        } else {
+            "functionalstorage:drawer_front/compacting_drawer_front".clone()
+        },
+        .SimpleCompactingDrawer => "functionalstorage:drawer_front/simple_compacting_drawer_front".clone(),
+        .EnderDrawer => "functionalstorage:drawer_front/ender_front".clone(),
+        _ => "".clone(),
+    }
+}
+
+/// Returns the `ItemSpec` for standalone item index `0..17`.
+@budget(max_heap_allocs: 0)
+pub fn item_spec(idx: u32) -> ItemSpec {
+    match idx {
+        0u32 => ItemSpec { upgrade: .None, max_stack: 1u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: false },
+        1u32 => ItemSpec { upgrade: .None, max_stack: 1u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: false },
+        2u32 => ItemSpec { upgrade: .Copper, max_stack: 64u16, glint: false, is_storage_upgrade: true, is_utility_upgrade: false },
+        3u32 => ItemSpec { upgrade: .Gold, max_stack: 64u16, glint: false, is_storage_upgrade: true, is_utility_upgrade: false },
+        4u32 => ItemSpec { upgrade: .Diamond, max_stack: 64u16, glint: false, is_storage_upgrade: true, is_utility_upgrade: false },
+        5u32 => ItemSpec { upgrade: .Netherite, max_stack: 64u16, glint: false, is_storage_upgrade: true, is_utility_upgrade: false },
+        6u32 => ItemSpec { upgrade: .IronDowngrade, max_stack: 64u16, glint: false, is_storage_upgrade: true, is_utility_upgrade: false },
+        7u32 => ItemSpec { upgrade: .MaxStorage, max_stack: 64u16, glint: true, is_storage_upgrade: true, is_utility_upgrade: false },
+        8u32 => ItemSpec { upgrade: .CreativeVending, max_stack: 64u16, glint: true, is_storage_upgrade: true, is_utility_upgrade: false },
+        9u32 => ItemSpec { upgrade: .Collector, max_stack: 64u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: true },
+        10u32 => ItemSpec { upgrade: .Puller, max_stack: 64u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: true },
+        11u32 => ItemSpec { upgrade: .Pusher, max_stack: 64u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: true },
+        12u32 => ItemSpec { upgrade: .Void, max_stack: 64u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: true },
+        13u32 => ItemSpec { upgrade: .Redstone, max_stack: 64u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: true },
+        14u32 => ItemSpec { upgrade: .Dripping, max_stack: 64u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: true },
+        15u32 => ItemSpec { upgrade: .WaterGenerator, max_stack: 64u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: true },
+        _ => ItemSpec { upgrade: .Obsidian, max_stack: 64u16, glint: false, is_storage_upgrade: false, is_utility_upgrade: true },
+    }
+}
+
+/// Returns the registry path (without `functionalstorage:`) for standalone item index `0..17`.
+@budget(max_heap_allocs: 0)
+pub fn item_path(idx: u32) -> str {
+    match idx {
+        0u32 => "linking_tool",
+        1u32 => "configuration_tool",
+        2u32 => "copper_upgrade",
+        3u32 => "gold_upgrade",
+        4u32 => "diamond_upgrade",
+        5u32 => "netherite_upgrade",
+        6u32 => "iron_downgrade",
+        7u32 => "max_storage_upgrade",
+        8u32 => "creative_vending_upgrade",
+        9u32 => "collector_upgrade",
+        10u32 => "puller_upgrade",
+        11u32 => "pusher_upgrade",
+        12u32 => "void_upgrade",
+        13u32 => "redstone_upgrade",
+        14u32 => "dripping_upgrade",
+        15u32 => "water_generator_upgrade",
+        _ => "obsidian_upgrade",
+    }
+}
+
+/// Returns the English display name for standalone item index `0..17`.
+@budget(max_heap_allocs: 0)
+pub fn item_display_name(idx: u32) -> str {
+    match idx {
+        0u32 => "Linking Tool",
+        1u32 => "Configuration Tool",
+        2u32 => "Copper Upgrade",
+        3u32 => "Gold Upgrade",
+        4u32 => "Diamond Upgrade",
+        5u32 => "Netherite Upgrade",
+        6u32 => "Iron Downgrade",
+        7u32 => "Max Storage Upgrade",
+        8u32 => "Creative Vending Upgrade",
+        9u32 => "Collector Upgrade",
+        10u32 => "Puller Upgrade",
+        11u32 => "Pusher Upgrade",
+        12u32 => "Void Upgrade",
+        13u32 => "Redstone Upgrade",
+        14u32 => "Dripping Upgrade",
+        15u32 => "Water Generator Upgrade",
+        _ => "Obsidian Generator Upgrade",
+    }
+}
+
+/// Precomputed `xxh64` lookup table for all 52 blocks, 17 items, and common vanilla IDs.
+pub struct IdCatalog {
+    /// Canonical `xxh64` for each block `0..52`.
+    pub blocks: [u64; 52]
+    /// Canonical `xxh64` for each standalone item `0..17`.
+    pub items: [u64; 17]
+    /// Reverse lookup `xxh64 -> block index`.
+    pub block_map: Map<u64, u32>
+    /// Reverse lookup `xxh64 -> standalone item index`.
+    pub item_map: Map<u64, u32>
+    /// `minecraft:water` fluid hash.
+    pub fluid_water: u64
+    /// `minecraft:lava` fluid hash.
+    pub fluid_lava: u64
+    /// `functionalstorage:milk` fluid hash (matches upstream `enableMilkFluid`).
+    pub fluid_milk: u64
+    /// `minecraft:bucket` item hash.
+    pub mc_bucket: u64
+    /// `minecraft:water_bucket` item hash.
+    pub mc_water_bucket: u64
+    /// `minecraft:lava_bucket` item hash.
+    pub mc_lava_bucket: u64
+    /// `minecraft:milk_bucket` item hash.
+    pub mc_milk_bucket: u64
+    /// `minecraft:glass_bottle` item hash.
+    pub mc_glass_bottle: u64
+    /// `minecraft:potion` item hash.
+    pub mc_potion: u64
+    /// `minecraft:water` potion hash.
+    pub mc_potion_water: u64
+    /// `minecraft:obsidian` item hash.
+    pub mc_obsidian: u64
+    /// `minecraft:enchanted_book` item hash.
+    pub mc_enchanted_book: u64
+    /// `minecraft:oak_planks` item hash.
+    pub mc_oak_planks: u64
+    /// `minecraft:item` entity type hash.
+    pub mc_entity_item: u64
+    /// `minecraft:air` block hash.
+    pub mc_air: u64
+    /// Tag hash: `functionalstorage:drawer`.
+    pub tag_drawer: u64
+    /// Tag hash: `functionalstorage:armory_cabinet_insertable`.
+    pub tag_armory_insertable: u64
+    /// Tag hash: `functionalstorage:drawer_storage_denylist`.
+    pub tag_drawer_denylist: u64
+    /// Tag hash: `functionalstorage:creative_vending_denylist`.
+    pub tag_vending_denylist: u64
+    /// Tag hash: `functionalstorage:creative_vending_upgrade_incompatible`.
+    pub tag_vending_incompat: u64
+    /// Tag hash: `functionalstorage:fluid_drawer_storage_denylist`.
+    pub tag_fluid_denylist: u64
+    /// Tag hash: `functionalstorage:ignore_crafting_check`.
+    pub tag_ignore_craft: u64
+    /// Tag hash: `minecraft:planks`.
+    pub tag_mc_planks: u64
+}
+
+/// Builds a populated `IdCatalog`.
+pub fn IdCatalog.new() -> IdCatalog {
+    let blocks: [u64; 52] = [0u64; 52]
+    let items: [u64; 17] = [0u64; 17]
+    let bm: Map<u64, u32> = Map.new<u64, u32>()
+    let im: Map<u64, u32> = Map.new<u64, u32>()
+    let i: u32 = 0u32
+    while i < FS_BLOCK_COUNT {
+        let p: str = block_path(i)
+        let h: u64 = content.id_hash(FS_NS, p)
+        blocks[i.to_u64()] = h
+        bm.insert(h, i)
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < FS_ITEM_COUNT {
+        let p: str = item_path(j)
+        let h: u64 = content.id_hash(FS_NS, p)
+        items[j.to_u64()] = h
+        im.insert(h, j)
+        j += 1u32
+    }
+    IdCatalog {
+        blocks: blocks,
+        items: items,
+        block_map: move bm,
+        item_map: move im,
+        fluid_water: content.id_hash_full("minecraft:water"),
+        fluid_lava: content.id_hash_full("minecraft:lava"),
+        fluid_milk: content.id_hash_full("functionalstorage:milk"),
+        mc_bucket: content.id_hash_full("minecraft:bucket"),
+        mc_water_bucket: content.id_hash_full("minecraft:water_bucket"),
+        mc_lava_bucket: content.id_hash_full("minecraft:lava_bucket"),
+        mc_milk_bucket: content.id_hash_full("minecraft:milk_bucket"),
+        mc_glass_bottle: content.id_hash_full("minecraft:glass_bottle"),
+        mc_potion: content.id_hash_full("minecraft:potion"),
+        mc_potion_water: content.id_hash_full("minecraft:water"),
+        mc_obsidian: content.id_hash_full("minecraft:obsidian"),
+        mc_enchanted_book: content.id_hash_full("minecraft:enchanted_book"),
+        mc_oak_planks: content.id_hash_full("minecraft:oak_planks"),
+        mc_entity_item: content.id_hash_full("minecraft:item"),
+        mc_air: content.id_hash_full("minecraft:air"),
+        tag_drawer: content.id_hash_full("functionalstorage:drawer"),
+        tag_armory_insertable: content.id_hash_full("functionalstorage:armory_cabinet_insertable"),
+        tag_drawer_denylist: content.id_hash_full("functionalstorage:drawer_storage_denylist"),
+        tag_vending_denylist: content.id_hash_full("functionalstorage:creative_vending_denylist"),
+        tag_vending_incompat: content.id_hash_full("functionalstorage:creative_vending_upgrade_incompatible"),
+        tag_fluid_denylist: content.id_hash_full("functionalstorage:fluid_drawer_storage_denylist"),
+        tag_ignore_craft: content.id_hash_full("functionalstorage:ignore_crafting_check"),
+        tag_mc_planks: content.id_hash_full("minecraft:planks"),
+    }
+}
+
+/// Returns the block `xxh64` for `idx` (`0..52`).
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.block_hash(c: IdCatalog, idx: u32) -> u64 {
+    if idx < FS_BLOCK_COUNT { c.blocks[idx.to_u64()] } else { 0u64 }
+}
+
+/// Returns the standalone item `xxh64` for `idx` (`0..17`).
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.item_hash(c: IdCatalog, idx: u32) -> u64 {
+    if idx < FS_ITEM_COUNT { c.items[idx.to_u64()] } else { 0u64 }
+}
+
+/// Looks up a block index (`0..52`) by canonical `xxh64`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.find_block(c: IdCatalog, h: u64) -> Option<u32> {
+    if h == 0u64 { return .None }
+    c.block_map.lookup(h)
+}
+
+/// Looks up a standalone item index (`0..17`) by canonical `xxh64`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.find_item(c: IdCatalog, h: u64) -> Option<u32> {
+    if h == 0u64 { return .None }
+    c.item_map.lookup(h)
+}
+
+/// Returns the `UpgradeKind` for `item_hash` (`.None` if not an upgrade).
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.upgrade_of(c: IdCatalog, h: u64) -> UpgradeKind {
+    match c.find_item(h) {
+        .Some(ii) => item_spec(ii).upgrade,
+        .None => .None,
+    }
+}
+
+/// Returns the full `"functionalstorage:<path>"` string if `h` is a mod block or item.
+pub fn IdCatalog.mod_id_str(c: IdCatalog, h: u64) -> Option<str> {
+    if c.find_block(h) is .Some(bi) {
+        let p: str = block_path(bi)
+        return .Some("functionalstorage:${p}")
+    }
+    if c.find_item(h) is .Some(ii) {
+        let p: str = item_path(ii)
+        return .Some("functionalstorage:${p}")
+    }
+    .None
+}
+
+/// Returns `true` when `h` is a vanilla bucket/bottle or Functional Storage fluid drawer item.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.is_fluid_container_item(c: IdCatalog, h: u64) -> bool {
+    if h == c.mc_bucket || h == c.mc_water_bucket || h == c.mc_lava_bucket
+        || h == c.mc_milk_bucket || h == c.mc_glass_bottle || h == c.mc_potion
+    {
+        return true
+    }
+    if c.find_block(h) is .Some(bi) {
+        return block_spec(bi).kind == .FluidDrawer
+    }
+    false
+}
+
+/// Returns a human-readable English name for a known fluid hash.
+pub fn fluid_display_name(ids: IdCatalog, fh: u64) -> str {
+    if fh == 0u64 { return "Empty".clone() }
+    if fh == ids.fluid_water { return "Water".clone() }
+    if fh == ids.fluid_lava { return "Lava".clone() }
+    if fh == ids.fluid_milk { return "Milk".clone() }
+    if fh == content.id_hash_full("minecraft:milk") || fh == content.id_hash_full("c:milk") {
+        return "Milk".clone()
+    }
+    "Fluid".clone()
+}
+
+/// Formats `n` with ASCII comma thousands separators (matches `NumberUtils.getFormattedNumber`).
+pub fn format_number(n: i64) -> str {
+    let neg: bool = n < 0i64
+    let u: u64 = if neg { (0i64 - (n + 1i64)).to_u64() + 1u64 } else { n.to_u64() }
+    let digits: str = "${u}"
+    let len: u64 = digits.len()
+    let out: str = if neg { "-".clone() } else { "".clone() }
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push(",")
+        }
+        out.push(digits[i..(i + 1u64)])
+        i += 1u64
+    }
+    out
+}
+
+/// Formats a fluid amount in exact millibuckets (`"1,000mb"`).
+pub fn format_fluid_mb(n: i64) -> str {
+    let s: str = format_number(n)
+    "${s}mb"
+}
+
+priv fn fmt_scaled_one_dec(n: i64, div: i64, round_whole: bool, suffix: str) -> str {
+    if round_whole {
+        let whole: i64 = (n + div / 2i64) / div
+        return "${whole}${suffix}"
+    }
+    // Round to nearest tenth (matches DecimalFormat("####0.#") without float drift).
+    let tenths_div: i64 = div / 10i64
+    let tenths: i64 = (n + tenths_div / 2i64) / tenths_div
+    let whole: i64 = tenths / 10i64
+    let frac: i64 = tenths % 10i64
+    if frac == 0i64 {
+        "${whole}${suffix}"
+    } else {
+        "${whole}.${frac}${suffix}"
+    }
+}
+
+/// Formats a large item count with `K`/`M`/`B` suffix (matches `NumberUtils.getFormatedBigNumber`).
+pub fn format_big_number(n: i64) -> str {
+    if n < 0i64 { return "0".clone() }
+    if n >= 1_000_000_000i64 {
+        return fmt_scaled_one_dec(n, 1_000_000_000i64, false, "B")
+    }
+    if n >= 1_000_000i64 {
+        return fmt_scaled_one_dec(n, 1_000_000i64, n > 100_000_000i64, "M")
+    }
+    if n >= 1_000i64 {
+        return fmt_scaled_one_dec(n, 1_000i64, n > 100_000i64, "K")
+    }
+    "${n}"
+}
+
+/// Formats a fluid amount in `mB` / `B` / `K B` / `M B` (matches `NumberUtils.getFormatedFluidBigNumber`).
+pub fn format_fluid_big_number(n: i64) -> str {
+    if n <= 0i64 { return "0 mB".clone() }
+    if n < 1_000i64 { return "${n} mB" }
+    if n >= 1_000_000_000i64 {
+        return fmt_scaled_one_dec(n, 1_000_000_000i64, false, "M B")
+    }
+    if n >= 1_000_000i64 {
+        return fmt_scaled_one_dec(n, 1_000_000i64, n > 100_000_000i64, "K B")
+    }
+    fmt_scaled_one_dec(n, 1_000i64, n > 100_000i64, " B")
+}
+
+/// Formats a non-negative `f64` multiplier cleanly (integer when exact, else 2 decimals).
+pub fn format_factor(v: f64) -> str {
+    if v >= 2_147_483_647.0f64 {
+        return "2147483647".clone()
+    }
+    let scaled: i64 = (v * 100.0f64 + 0.5f64).to_i64()
+    let whole: i64 = scaled / 100i64
+    let frac: i64 = scaled % 100i64
+    if frac == 0i64 {
+        "${whole}"
+    } else if frac < 10i64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Converts a 24-bit `0x00RRGGBB` color + alpha byte to `0xRRGGBBAA` (Marrow UI/tooltip format).
+@budget(max_heap_allocs: 0)
+pub fn rgb_to_rgba(rgb: u32, alpha: u8) -> u32 {
+    ((rgb & 0x00FF_FFFFu32) << 8u32) | alpha.to_u32()
+}
+
+/// Converts HSV (`h` in `[0, 360)`, `s = 1`, `v = 1`) to 24-bit `0x00RRGGBB` (for Netherite upgrade name).
+@budget(max_heap_allocs: 0)
+pub fn hsv_hue_to_rgb(hue_deg: u32) -> u32 {
+    let h: u32 = hue_deg % 360u32
+    let sector: u32 = h / 60u32
+    let rem: u32 = h % 60u32
+    let up: u32 = (rem * 255u32) / 60u32
+    let dn: u32 = 255u32 - up
+    let (r, g, b): (u32, u32, u32) = match sector {
+        0u32 => (255u32, up, 0u32),
+        1u32 => (dn, 255u32, 0u32),
+        2u32 => (0u32, 255u32, up),
+        3u32 => (0u32, dn, 255u32),
+        4u32 => (up, 0u32, 255u32),
+        _ => (255u32, 0u32, dn),
+    }
+    (r << 16u32) | (g << 8u32) | b
+}
+
+priv fn push_hex_u32(mut out: str, v: u32, digits: u32) {
+    let hex: str = "0123456789abcdef"
+    let i: u32 = 0u32
+    while i < digits {
+        let shift: u32 = (digits - 1u32 - i) * 4u32
+        let nib: u64 = ((v >> shift) & 0xFu32).to_u64()
+        out.push(hex[nib..(nib + 1u64)])
+        i += 1u32
+    }
+}
+
+/// Generates a deterministic UUID-shaped 5-segment Ender Drawer frequency string
+/// (`8-4-4-4-12` lowercase hex) from a seed, coordinate, and monotonic sequence.
+pub fn make_ender_frequency(seq: u64, pos: BlockCoord, tick: u64) -> str {
+    let s: str = "fs:${seq}:${pos.dim}:${pos.x}:${pos.y}:${pos.z}:${tick}"
+    let h1: u64 = marrow.channel_hash(s)
+    let s2: str = "${s}:b:${h1}"
+    let h2: u64 = marrow.channel_hash(s2)
+    let out: str = "".clone()
+    push_hex_u32(mut out, (h1 >> 32u64).to_u32(), 8u32)
+    out.push("-")
+    push_hex_u32(mut out, ((h1 >> 16u64) & 0xFFFFu64).to_u32(), 4u32)
+    out.push("-")
+    push_hex_u32(mut out, ((h1 & 0x0FFFu64) | 0x4000u64).to_u32(), 4u32)
+    out.push("-")
+    push_hex_u32(mut out, (((h2 >> 48u64) & 0x3FFFu64) | 0x8000u64).to_u32(), 4u32)
+    out.push("-")
+    push_hex_u32(mut out, ((h2 >> 32u64) & 0xFFFFu64).to_u32(), 4u32)
+    push_hex_u32(mut out, (h2 & 0xFFFF_FFFFu64).to_u32(), 8u32)
+    out
+}
+
+/// Converts an ASCII string to lowercase (for Armory Cabinet search matching).
+pub fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}

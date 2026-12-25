@@ -1,0 +1,17 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:framed_simple_compacting_drawer_from_simple",
+  "category": "misc",
+  "pattern": [
+    "SSS",
+    "SDS",
+    " S "
+  ],
+  "key": {
+    "D": "functionalstorage:simple_compacting_drawer",
+    "S": "#c:nuggets/iron"
+  },
+  "result": {
+    "id": "functionalstorage:framed_simple_compacting_drawer"
+  }
+}

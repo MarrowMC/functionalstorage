@@ -1,0 +1,17 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "functionalstorage:iron_downgrade",
+  "category": "misc",
+  "pattern": [
+    "III",
+    "IDI",
+    "III"
+  ],
+  "key": {
+    "D": "#functionalstorage:drawer",
+    "I": "#c:ingots/iron"
+  },
+  "result": {
+    "id": "functionalstorage:iron_downgrade"
+  }
+}

@@ -1,0 +1,2019 @@
+namespace functionalstorage
+
+// Pure, authoritative, conservation-verified simulation model for all 52
+// Functional Storage blocks:
+// - `StandardDrawer` (1x1, 1x2, 2x2; wood + framed) -> `BigInventoryHandler`
+// - `CompactingDrawer` (3-tier) & `SimpleCompactingDrawer` (2-tier) -> `CompactingInventoryHandler`
+// - `FluidDrawer` (1x1, 1x2, 2x2; stone + framed) -> `BigFluidHandler`
+// - `EnderDrawer` (global cross-dimension frequency-shared) -> `EnderInventoryHandler`
+// - `Controller` & `ControllerExtension` -> `ConnectedDrawers` (priority DESC, distSq ASC)
+// - `ArmoryCabinet` (4,096 unstackable items, sparse storage + break/reload vaults)
+
+/// One bulk item slot in a `StandardDrawer` or `EnderEntry`.
+@derive(Copy, Eq)
+pub struct BigSlot {
+    /// Stored/locked template item `xxh64` (`0` when empty and unlocked).
+    pub item_hash: u64
+    /// Stored/locked `MCP1` `meta_id`.
+    pub meta_id: u32
+    /// Item's `max_stack` (`1..=255`, default `64`).
+    pub max_stack: u16
+    /// Real stored item count (`0..=FS_I32_MAX`; never inflated by `CreativeVending`).
+    pub amount: i64
+}
+
+/// Returns an empty `BigSlot`.
+@budget(max_heap_allocs: 0)
+pub fn BigSlot.empty() -> BigSlot {
+    BigSlot { item_hash: 0u64, meta_id: 0u32, max_stack: 64u16, amount: 0i64 }
+}
+
+/// Returns `true` when no template item is bound.
+@budget(max_heap_allocs: 0)
+pub fn BigSlot.is_empty(s: BigSlot) -> bool {
+    s.item_hash == 0u64
+}
+
+/// One bulk fluid tank in a `FluidDrawer`.
+@derive(Copy, Eq)
+pub struct FluidTank {
+    /// Stored fluid `xxh64` (`0` when empty).
+    pub fluid_hash: u64
+    /// Locked filter fluid `xxh64` (`0` when unfiltered).
+    pub filter_hash: u64
+    /// Real stored fluid amount in mB (`0..=FS_I32_MAX`).
+    pub amount: i64
+}
+
+/// Returns an empty `FluidTank`.
+@budget(max_heap_allocs: 0)
+pub fn FluidTank.empty() -> FluidTank {
+    FluidTank { fluid_hash: 0u64, filter_hash: 0u64, amount: 0i64 }
+}
+
+/// Global cross-dimension shared storage for one Ender Drawer frequency.
+@derive(Copy, Eq)
+pub struct EnderEntry {
+    /// Single shared item slot (base `32 * 64 * 4 = 8192` scaled by `max_stack / 64`).
+    pub slot: BigSlot
+    /// Shared lock state across all Ender Drawers on this frequency.
+    pub locked: bool
+    /// Shared permanent void-upgrade flag (set by consuming a `void_upgrade`).
+    pub void_items: bool
+}
+
+/// Returns an empty `EnderEntry`.
+@budget(max_heap_allocs: 0)
+pub fn EnderEntry.empty() -> EnderEntry {
+    EnderEntry { slot: BigSlot.empty(), locked: false, void_items: false }
+}
+
+/// Returns the capacity of an `EnderEntry` for an item with `max_stack`.
+@budget(max_heap_allocs: 0)
+pub fn ender_slot_limit(max_stack: u16) -> i64 {
+    let ms: i64 = if max_stack == 0u16 { 64i64 } else { max_stack.to_i64() }
+    let v: i64 = (FS_ENDER_BASE_ITEMS * ms) / 64i64
+    if v < 1i64 { 1i64 } else if v > FS_I32_MAX { FS_I32_MAX } else { v }
+}
+
+/// One occupied slot inside an `ArmoryCabinet` (sparse, sorted by `slot` index).
+@derive(Copy, Eq)
+pub struct ArmoryEntry {
+    /// Backing slot index (`0..armory_cabinet_size`).
+    pub slot: u16
+    /// Canonical item `xxh64` (non-zero).
+    pub item_hash: u64
+    /// Interned `MCP1` `meta_id`.
+    pub meta_id: u32
+}
+
+/// Placed `ArmoryCabinet` block state.
+pub struct ArmoryNode {
+    /// World coordinate.
+    pub pos: BlockCoord
+    /// Horizontal facing (`2..=5`).
+    pub facing: u8
+    /// Occupied slots, kept strictly sorted by ascending `slot`.
+    pub entries: Vec<ArmoryEntry>
+}
+
+/// Creates an empty `ArmoryNode`.
+pub fn ArmoryNode.new(pos: BlockCoord, facing: u8) -> ArmoryNode {
+    ArmoryNode {
+        pos: pos,
+        facing: if is_horiz_face(facing) { facing } else { content.FACE_NORTH },
+        entries: Vec.new<ArmoryEntry>(),
+    }
+}
+
+/// Binary-searches `entries` for `slot`; returns `(found, index)`.
+@budget(max_heap_allocs: 0)
+pub fn armory_find_pos(entries: [ArmoryEntry], slot: u16) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let s: u16 = entries[mid].slot
+        if s == slot { return (true, mid) }
+        if s < slot { lo = mid + 1u64 } else { hi = mid }
+    }
+    (false, lo)
+}
+
+/// Returns the `FsStack` stored at `slot` (count `1`, or empty).
+@budget(max_heap_allocs: 0)
+pub fn ArmoryNode.get(a: ArmoryNode, slot: u16) -> FsStack {
+    let (found, idx): (bool, u64) = armory_find_pos(a.entries.view_of(), slot)
+    if !found { return FsStack.empty() }
+    let e: ArmoryEntry = a.entries[idx]
+    FsStack.new(e.item_hash, e.meta_id, 1u16, 1i64)
+}
+
+/// Sets or clears `slot` (`0..cap`), maintaining sorted order.
+pub fn ArmoryNode.set(mut a: ArmoryNode, slot: u16, item_hash: u64, meta_id: u32, cap: u32) -> bool {
+    if slot.to_u32() >= cap { return false }
+    let (found, idx): (bool, u64) = armory_find_pos(a.entries.view_of(), slot)
+    if item_hash == 0u64 {
+        if !found { return false }
+        let n: u64 = a.entries.len()
+        let i: u64 = idx
+        while i + 1u64 < n {
+            a.entries[i] = a.entries[i + 1u64]
+            i += 1u64
+        }
+        let _ = try { a.entries.pop()? } catch { NotFound { .. } => ArmoryEntry { slot: 0u16, item_hash: 0u64, meta_id: 0u32 } }
+        return true
+    }
+    let ne: ArmoryEntry = ArmoryEntry { slot: slot, item_hash: item_hash, meta_id: meta_id }
+    if found {
+        a.entries[idx] = ne
+        return true
+    }
+    a.entries.push(ne)
+    let i: u64 = a.entries.len() - 1u64
+    while i > idx {
+        a.entries[i] = a.entries[i - 1u64]
+        i -= 1u64
+    }
+    a.entries[idx] = ne
+    true
+}
+
+/// Returns the lowest unoccupied slot index in `0..cap`, or `.None` when full.
+@budget(max_heap_allocs: 0)
+pub fn ArmoryNode.first_free_slot(a: ArmoryNode, cap: u32) -> Option<u16> {
+    let n: u64 = a.entries.len()
+    let i: u64 = 0u64
+    while i < n && i < cap.to_u64() {
+        if a.entries[i].slot.to_u64() != i {
+            return .Some(i.to_u16())
+        }
+        i += 1u64
+    }
+    if n < cap.to_u64() { .Some(n.to_u16()) } else { .None }
+}
+
+/// Clones a `Vec<ArmoryEntry>`.
+pub fn clone_armory_entries(src: [ArmoryEntry]) -> Vec<ArmoryEntry> {
+    let out: Vec<ArmoryEntry> = Vec.with_capacity<ArmoryEntry>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Placed `ControllableDrawerTile` (covers all 51 non-armory blocks: standard,
+/// fluid, compacting, simple compacting, ender, controller, controller extension).
+pub struct DrawerNode {
+    /// World coordinate.
+    pub pos: BlockCoord
+    /// Block index (`0..52`, never `BLK_ARMORY`).
+    pub block_idx: u32
+    /// Front face (`0..=5` for 24-way, `2..=5` for 4-way).
+    pub facing: u8
+    /// Roll direction when `facing` is `UP`/`DOWN` (`0` = `DOWN` when horizontal).
+    pub subfacing: u8
+    /// Locked state (mirrored to `locked` blockstate property).
+    pub locked: bool
+    /// Controller routing priority (`0..=999_999_999`).
+    pub priority: i32
+    /// Display options toggled by `ConfigurationTool`.
+    pub options: DrawerOptions
+    /// 3-material framed block styling.
+    pub frame: FrameData
+    /// Storage / range upgrade slots (up to 4).
+    pub storage_upgrades: [UpgradeSlot; 4]
+    /// Utility upgrade slots (up to 3).
+    pub utility_upgrades: [UpgradeSlot; 3]
+    /// True when linked to a `StorageController`.
+    pub has_controller: bool
+    /// Linked controller coordinate.
+    pub controller_pos: BlockCoord
+    /// Left-click extraction cooldown (`0..=3` ticks, transient).
+    pub remove_ticks: u8
+    /// Standard drawer item slots (`0..4`).
+    pub slots: [BigSlot; 4]
+    /// Compacting drawer pooled base-unit amount (`0..=FS_I32_MAX`).
+    pub comp_amount: i64
+    /// Compacting drawer parent item `xxh64` (for `/reload` recalculation).
+    pub comp_parent: u64
+    /// Compacting drawer parent `meta_id`.
+    pub comp_parent_meta: u32
+    /// Compacting drawer resolved tiers (`0` = lowest, `1` = mid, `2` = highest).
+    pub comp_results: [CompResult; 3]
+    /// Compacting drawer populated tier count (`0..=3`).
+    pub comp_configured: u8
+    /// True once compacting recipes have been verified against the active `data_revision`.
+    pub comp_checked: bool
+    /// Fluid drawer tanks (`0..4`).
+    pub tanks: [FluidTank; 4]
+    /// Ender drawer frequency string (empty for non-ender blocks).
+    pub ender_freq: str
+    /// Controller's linked drawer/extension coordinates (sorted by `priority DESC, dist_sq ASC`).
+    pub connected: Vec<BlockCoord>
+    /// Last emitted comparator level (`0..=15`, `255` = unsynced).
+    pub last_comparator: u8
+    /// Last emitted redstone signal (`0..=15`, `255` = unsynced).
+    pub last_redstone: u8
+}
+
+/// Creates a fresh `DrawerNode`.
+pub fn DrawerNode.new(pos: BlockCoord, block_idx: u32, facing: u8, subfacing: u8) -> DrawerNode {
+    let sp: BlockSpec = block_spec(block_idx)
+    let f: u8 = if sp.twenty_four_way {
+        if is_valid_face(facing) { facing } else { content.FACE_NORTH }
+    } else {
+        if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
+    }
+    let sf: u8 = if sp.twenty_four_way && (f == content.FACE_UP || f == content.FACE_DOWN) {
+        if is_horiz_face(subfacing) { subfacing } else { content.FACE_NORTH }
+    } else {
+        content.FACE_DOWN
+    }
+    DrawerNode {
+        pos: pos,
+        block_idx: block_idx,
+        facing: f,
+        subfacing: sf,
+        locked: false,
+        priority: 0i32,
+        options: DrawerOptions.defaults(),
+        frame: FrameData.empty(),
+        storage_upgrades: [UpgradeSlot.empty(); 4],
+        utility_upgrades: [UpgradeSlot.empty(); 3],
+        has_controller: false,
+        controller_pos: BlockCoord.new(0i32, 0i32, 0i32, 0i32),
+        remove_ticks: 0u8,
+        slots: [BigSlot.empty(); 4],
+        comp_amount: 0i64,
+        comp_parent: 0u64,
+        comp_parent_meta: 0u32,
+        comp_results: [CompResult.empty(); 3],
+        comp_configured: if sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer { sp.slots } else { 0u8 },
+        comp_checked: true,
+        tanks: [FluidTank.empty(); 4],
+        ender_freq: "".clone(),
+        connected: Vec.new<BlockCoord>(),
+        last_comparator: 255u8,
+        last_redstone: 255u8,
+    }
+}
+
+/// Deep-copies a `DrawerNode`.
+pub fn DrawerNode.copy_node(d: DrawerNode) -> DrawerNode {
+    let conn: Vec<BlockCoord> = Vec.with_capacity<BlockCoord>(d.connected.len())
+    let i: u64 = 0u64
+    while i < d.connected.len() {
+        conn.push(d.connected[i])
+        i += 1u64
+    }
+    DrawerNode {
+        pos: d.pos,
+        block_idx: d.block_idx,
+        facing: d.facing,
+        subfacing: d.subfacing,
+        locked: d.locked,
+        priority: d.priority,
+        options: d.options,
+        frame: d.frame,
+        storage_upgrades: d.storage_upgrades,
+        utility_upgrades: d.utility_upgrades,
+        has_controller: d.has_controller,
+        controller_pos: d.controller_pos,
+        remove_ticks: d.remove_ticks,
+        slots: d.slots,
+        comp_amount: d.comp_amount,
+        comp_parent: d.comp_parent,
+        comp_parent_meta: d.comp_parent_meta,
+        comp_results: d.comp_results,
+        comp_configured: d.comp_configured,
+        comp_checked: d.comp_checked,
+        tanks: d.tanks,
+        ender_freq: d.ender_freq.clone(),
+        connected: move conn,
+        last_comparator: d.last_comparator,
+        last_redstone: d.last_redstone,
+    }
+}
+
+/// Returns `true` when `d` has a `CreativeVending` upgrade installed.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.is_creative(d: DrawerNode) -> bool {
+    let n: u64 = block_spec(d.block_idx).storage_upgrade_slots.to_u64()
+    let i: u64 = 0u64
+    while i < n && i < 4u64 {
+        if d.storage_upgrades[i].kind == .CreativeVending { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `d` has a `Void` upgrade installed in its utility slots
+/// (for `EnderDrawer`, callers should use `FsWorld.node_is_void`).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.has_local_void(d: DrawerNode) -> bool {
+    let n: u64 = block_spec(d.block_idx).utility_upgrade_slots.to_u64()
+    let i: u64 = 0u64
+    while i < n && i < 3u64 {
+        if d.utility_upgrades[i].kind == .Void { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the effective `SizeProvider` multiplier for `d` (stacks, buckets, or range).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.storage_multiplier(d: DrawerNode, cfg: FsConfig) -> f64 {
+    let sp: BlockSpec = block_spec(d.block_idx)
+    let (axis, base): (SizeAxis, i64) = match sp.kind {
+        .FluidDrawer => (.Fluid, sp.base_size),
+        .Controller => (.Range, cfg.controller_linking_range.to_i64()),
+        .ControllerExtension => (.Range, cfg.controller_linking_range.to_i64()),
+        _ => (.Item, sp.base_size),
+    }
+    calc_size_factor(cfg, axis, base, d.storage_upgrades, sp.storage_upgrade_slots, -1i32, .None)
+}
+
+/// Returns the slot limit (in items) for a `StandardDrawer` slot and `max_stack`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.std_slot_limit(d: DrawerNode, slot: u64, max_stack: u16, cfg: FsConfig) -> i64 {
+    let sp: BlockSpec = block_spec(d.block_idx)
+    if d.is_creative() || slot >= sp.slots.to_u64() { return FS_I32_MAX }
+    let ms: u16 = if max_stack > 0u16 {
+        max_stack
+    } else if !d.slots[slot].is_empty() {
+        d.slots[slot].max_stack
+    } else {
+        64u16
+    }
+    let mult: f64 = d.storage_multiplier(cfg)
+    clamp_floor_mul_i32(mult, ms.to_f64())
+}
+
+/// Returns the tank capacity (in mB) for a `FluidDrawer`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.fluid_tank_capacity(d: DrawerNode, cfg: FsConfig) -> i64 {
+    if d.is_creative() { return FS_I32_MAX }
+    clamp_floor_mul_i32(d.storage_multiplier(cfg), 1000.0f64)
+}
+
+/// Returns the total base-unit capacity of a `CompactingDrawer` / `SimpleCompactingDrawer`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.comp_total_cap(d: DrawerNode, cfg: FsConfig) -> i64 {
+    let base_units: f64 = if d.comp_configured == 2u8 { 576.0f64 } else { 5184.0f64 }
+    clamp_floor_mul_i32(d.storage_multiplier(cfg), base_units)
+}
+
+/// Returns the slot limit for a `CompactingDrawer` / `SimpleCompactingDrawer` slot.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.comp_slot_limit(d: DrawerNode, slot: u64, cfg: FsConfig) -> i64 {
+    let sp: BlockSpec = block_spec(d.block_idx)
+    if d.is_creative() || slot >= sp.slots.to_u64() { return FS_I32_MAX }
+    let needed: i64 = if d.comp_results[slot].needed < 1i64 { 1i64 } else { d.comp_results[slot].needed }
+    d.comp_total_cap(cfg) / needed
+}
+
+/// Returns `true` when at least one compacting tier is configured.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.comp_is_setup(d: DrawerNode) -> bool {
+    let n: u64 = block_spec(d.block_idx).slots.to_u64()
+    let i: u64 = 0u64
+    while i < n && i < 3u64 {
+        if !d.comp_results[i].is_empty() { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `d` holds any item/fluid/upgrade/lock/priority/non-default option
+/// (used for `isEverythingEmpty` on non-ender drawers).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.has_any_upgrades(d: DrawerNode) -> bool {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !d.storage_upgrades[i].is_empty() { return true }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 3u64 {
+        if !d.utility_upgrades[j].is_empty() { return true }
+        j += 1u64
+    }
+    false
+}
+
+/// Recalculates a compacting drawer's tiers from `(parent_hash, parent_meta)` and `slot_in`
+/// (`-1` to rearrange), preserving stored count of the previous parent item on `/reload`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.comp_recalculate(
+    mut d: DrawerNode,
+    parent_hash: u64,
+    parent_meta: u32,
+    slot_in: i32,
+    reg: CompTierRegistry,
+    ic: ItemCatalog,
+) {
+    if parent_hash == 0u64 { return }
+    let sp: BlockSpec = block_spec(d.block_idx)
+    let n: u64 = sp.slots.to_u64()
+    let target_slot: i32 = slot_in
+    if target_slot == -1i32 && d.comp_is_setup() {
+        let i: u64 = 0u64
+        while i < n && i < 3u64 {
+            if d.comp_results[i].item_hash == parent_hash && d.comp_results[i].meta_id == parent_meta {
+                target_slot = i.to_i32()
+                break
+            }
+            i += 1u64
+        }
+    }
+    let old_parent: u64 = d.comp_parent
+    let old_meta: u32 = d.comp_parent_meta
+    let old_count: i64 = d.comp_amount
+    if old_parent != 0u64 {
+        let i: u64 = 0u64
+        while i < n && i < 3u64 {
+            if d.comp_results[i].item_hash == old_parent && d.comp_results[i].meta_id == old_meta {
+                let nd: i64 = if d.comp_results[i].needed < 1i64 { 1i64 } else { d.comp_results[i].needed }
+                old_count = d.comp_amount / nd
+                break
+            }
+            i += 1u64
+        }
+    }
+    let (res, cfg_cnt): ([CompResult; 3], u8) = reg.setup(parent_hash, parent_meta, sp.slots, target_slot, ic)
+    d.comp_results = res
+    d.comp_configured = cfg_cnt
+    // Pick lowest non-empty tier as parent (matches upstream `setup`).
+    d.comp_parent = 0u64
+    d.comp_parent_meta = 0u32
+    let k: u64 = 0u64
+    while k < n && k < 3u64 {
+        if !res[k].is_empty() {
+            d.comp_parent = res[k].item_hash
+            d.comp_parent_meta = res[k].meta_id
+            break
+        }
+        k += 1u64
+    }
+    if old_parent != 0u64 && d.comp_amount > 0i64 {
+        let j: u64 = 0u64
+        while j < n && j < 3u64 {
+            if res[j].item_hash == old_parent && res[j].meta_id == old_meta {
+                let scaled: i64 = old_count * res[j].needed
+                d.comp_amount = if scaled > FS_I32_MAX { FS_I32_MAX } else { scaled }
+                break
+            }
+            j += 1u64
+        }
+    }
+    d.comp_checked = true
+}
+
+/// Resets a compacting drawer's tiers if unlocked and empty.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.comp_reset_if_unlocked(mut d: DrawerNode) {
+    if d.locked { return }
+    d.comp_results = [CompResult.empty(); 3]
+    d.comp_parent = 0u64
+    d.comp_parent_meta = 0u32
+    d.comp_configured = block_spec(d.block_idx).slots
+}
+
+/// Checks whether `new_upg` (may be `.None` for removal) can replace storage upgrade `slot`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.can_replace_storage_upgrade(
+    d: DrawerNode,
+    slot: u64,
+    new_upg: UpgradeKind,
+    cfg: FsConfig,
+    ids: IdCatalog,
+    tp: TagPolicy,
+) -> bool {
+    let sp: BlockSpec = block_spec(d.block_idx)
+    if slot >= sp.storage_upgrade_slots.to_u64() || slot >= 4u64 { return false }
+    if sp.kind == .Controller || sp.kind == .ControllerExtension {
+        if new_upg == .None { return true }
+        return upgrade_has_range_modifier(new_upg)
+    }
+    if new_upg != .None && !upgrade_is_storage(new_upg) { return false }
+    // Check creative vending upgrade incompatibility tag.
+    if new_upg != .None {
+        let ins_creative: bool = new_upg == .CreativeVending
+        let ins_h: u64 = match upgrade_item_idx(new_upg) { .Some(ii) => ids.item_hash(ii), .None => 0u64 }
+        let ins_incompat: bool = tp.is_vending_incompat(ins_h)
+        if ins_creative || ins_incompat {
+            let i: u64 = 0u64
+            while i < sp.storage_upgrade_slots.to_u64() {
+                if i != slot {
+                    let sk: UpgradeKind = d.storage_upgrades[i].kind
+                    if sk != .None {
+                        let sh: u64 = match upgrade_item_idx(sk) { .Some(ii) => ids.item_hash(ii), .None => 0u64 }
+                        if (ins_creative && tp.is_vending_incompat(sh)) || (ins_incompat && sk == .CreativeVending) {
+                            return false
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    if new_upg == .CreativeVending {
+        // Reject if any stored item is in `creative_vending_denylist`.
+        if sp.kind == .StandardDrawer {
+            let i: u64 = 0u64
+            while i < sp.slots.to_u64() {
+                if !d.slots[i].is_empty() && tp.vending_deny.contains(d.slots[i].item_hash) {
+                    return false
+                }
+                i += 1u64
+            }
+        } else if sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer {
+            let i: u64 = 0u64
+            while i < sp.slots.to_u64() {
+                if !d.comp_results[i].is_empty() && tp.vending_deny.contains(d.comp_results[i].item_hash) {
+                    return false
+                }
+                i += 1u64
+            }
+        }
+        return true
+    }
+    // Always allow removing CreativeVending (real amounts remain <= capacity).
+    if d.storage_upgrades[slot].kind == .CreativeVending && new_upg == .None {
+        return true
+    }
+    if new_upg != .None && !upgrade_has_size_modifier(new_upg) {
+        return false
+    }
+    let axis: SizeAxis = if sp.kind == .FluidDrawer { .Fluid } else { .Item }
+    let new_mult: f64 = calc_size_factor(
+        cfg, axis, sp.base_size, d.storage_upgrades, sp.storage_upgrade_slots, slot.to_i32(), new_upg,
+    )
+    if sp.kind == .StandardDrawer {
+        let i: u64 = 0u64
+        while i < sp.slots.to_u64() {
+            if !d.slots[i].is_empty() && d.slots[i].amount > 0i64 {
+                let lim: i64 = clamp_floor_mul_i32(new_mult, d.slots[i].max_stack.to_f64())
+                if d.slots[i].amount > lim { return false }
+            }
+            i += 1u64
+        }
+        return true
+    }
+    if sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer {
+        let base_units: f64 = if d.comp_configured == 2u8 { 576.0f64 } else { 5184.0f64 }
+        let new_cap: i64 = clamp_floor_mul_i32(new_mult, base_units)
+        return d.comp_amount <= new_cap
+    }
+    if sp.kind == .FluidDrawer {
+        let new_cap: i64 = clamp_floor_mul_i32(new_mult, 1000.0f64)
+        let i: u64 = 0u64
+        while i < sp.slots.to_u64() {
+            if d.tanks[i].fluid_hash != 0u64 && d.tanks[i].amount > new_cap { return false }
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Checks whether `new_upg` can be placed in utility upgrade `slot` (enforces max 1 `Void`).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.can_insert_utility_upgrade(d: DrawerNode, slot: u64, new_upg: UpgradeKind) -> bool {
+    let sp: BlockSpec = block_spec(d.block_idx)
+    if slot >= sp.utility_upgrade_slots.to_u64() || slot >= 3u64 { return false }
+    if new_upg == .None { return true }
+    if !upgrade_is_utility(new_upg) { return false }
+    if new_upg == .Void {
+        let i: u64 = 0u64
+        while i < sp.utility_upgrade_slots.to_u64() {
+            if i != slot && d.utility_upgrades[i].kind == .Void { return false }
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// One resolved logical slot in a controller's flattened item or fluid handler.
+@derive(Copy, Eq)
+pub struct CtrlSlotRef {
+    /// Index into `FsWorld.nodes`.
+    pub node_idx: u64
+    /// Slot/tank index within that node.
+    pub slot: u64
+}
+
+/// Complete authoritative world state for Functional Storage.
+pub struct FsWorld {
+    /// All placed non-armory nodes (drawers, controllers, extensions).
+    pub nodes: Vec<DrawerNode>
+    /// Fast coordinate -> index into `nodes`.
+    pub node_index: Map<BlockCoord, u64>
+    /// All placed Armory Cabinets.
+    pub armories: Vec<ArmoryNode>
+    /// Fast coordinate -> index into `armories`.
+    pub armory_index: Map<BlockCoord, u64>
+    /// Global cross-dimension Ender Drawer frequencies.
+    pub ender: Map<str, EnderEntry>
+    /// Persisted broken Armory Cabinet item vaults (keyed by unique `vault_id`).
+    pub armory_vaults: Map<u64, Vec<ArmoryEntry>>
+    /// Monotonic allocator for `armory_vaults` IDs.
+    pub next_vault_id: u64
+    /// Monotonic allocator for newly placed Ender Drawer frequencies.
+    pub next_freq_seq: u64
+    /// Monotonic mutation counter (for dirty tracking and render/frame sync).
+    pub revision: u64
+}
+
+/// Creates an empty `FsWorld`.
+pub fn FsWorld.new() -> FsWorld {
+    FsWorld {
+        nodes: Vec.new<DrawerNode>(),
+        node_index: Map.new<BlockCoord, u64>(),
+        armories: Vec.new<ArmoryNode>(),
+        armory_index: Map.new<BlockCoord, u64>(),
+        ender: Map.new<str, EnderEntry>(),
+        armory_vaults: Map.new<u64, Vec<ArmoryEntry>>(),
+        next_vault_id: 1u64,
+        next_freq_seq: 1u64,
+        revision: 0u64,
+    }
+}
+
+/// Clears all world state.
+pub fn FsWorld.clear(mut w: FsWorld) {
+    w.nodes.clear()
+    w.node_index.clear()
+    w.armories.clear()
+    w.armory_index.clear()
+    w.ender.clear()
+    w.armory_vaults.clear()
+    w.next_vault_id = 1u64
+    w.next_freq_seq = 1u64
+    w.revision += 1u64
+}
+
+/// Rebuilds `node_index` and `armory_index` (after deserialization).
+pub fn FsWorld.rebuild_indices(mut w: FsWorld) {
+    w.node_index.clear()
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        w.node_index.insert(w.nodes[i].pos, i)
+        i += 1u64
+    }
+    w.armory_index.clear()
+    let j: u64 = 0u64
+    while j < w.armories.len() {
+        w.armory_index.insert(w.armories[j].pos, j)
+        j += 1u64
+    }
+}
+
+/// Looks up a `DrawerNode` index by `pos`.
+@budget(max_heap_allocs: 0)
+pub fn FsWorld.find_node(w: FsWorld, pos: BlockCoord) -> Option<u64> {
+    w.node_index.lookup(pos)
+}
+
+/// Looks up an `ArmoryNode` index by `pos`.
+@budget(max_heap_allocs: 0)
+pub fn FsWorld.find_armory(w: FsWorld, pos: BlockCoord) -> Option<u64> {
+    w.armory_index.lookup(pos)
+}
+
+/// Inserts or replaces a `DrawerNode` at `node.pos`.
+pub fn FsWorld.put_node(mut w: FsWorld, move node: DrawerNode) -> u64 {
+    let pos: BlockCoord = node.pos
+    if w.node_index.lookup(pos) is .Some(idx) {
+        w.nodes[idx] = move node
+        w.revision += 1u64
+        return idx
+    }
+    let idx: u64 = w.nodes.len()
+    w.nodes.push(move node)
+    w.node_index.insert(pos, idx)
+    w.revision += 1u64
+    idx
+}
+
+/// Removes and returns the `DrawerNode` at `pos` (unlinking from any controller,
+/// or clearing `controller_pos` on linked drawers if removing a controller).
+pub fn FsWorld.remove_node(mut w: FsWorld, pos: BlockCoord, cfg: FsConfig) -> Option<DrawerNode> {
+    let .Some(idx) = w.node_index.lookup(pos) else { return .None }
+    let sp: BlockSpec = block_spec(w.nodes[idx].block_idx)
+    let had_ctrl: bool = w.nodes[idx].has_controller
+    let ctrl_pos: BlockCoord = w.nodes[idx].controller_pos
+    let is_ctrl: bool = sp.kind == .Controller
+    let last: u64 = w.nodes.len() - 1u64
+    let _ = w.node_index.remove(pos)
+    let removed: DrawerNode = if idx == last {
+        try { w.nodes.pop()? } catch { NotFound { .. } => return .None }
+    } else {
+        let tail: DrawerNode = try { w.nodes.pop()? } catch { NotFound { .. } => return .None }
+        let tail_pos: BlockCoord = tail.pos
+        let old: DrawerNode = w.nodes[idx].copy_node()
+        w.nodes[idx] = move tail
+        w.node_index.insert(tail_pos, idx)
+        old
+    }
+    if is_ctrl {
+        let i: u64 = 0u64
+        while i < removed.connected.len() {
+            let cp: BlockCoord = removed.connected[i]
+            if w.find_node(cp) is .Some(ci) {
+                if w.nodes[ci].has_controller && w.nodes[ci].controller_pos == pos {
+                    w.nodes[ci].has_controller = false
+                }
+            }
+            i += 1u64
+        }
+    } else if had_ctrl {
+        let _ = w.controller_unlink_one(ctrl_pos, pos, cfg)
+    }
+    w.revision += 1u64
+    .Some(removed)
+}
+
+/// Inserts or replaces an `ArmoryNode`.
+pub fn FsWorld.put_armory(mut w: FsWorld, move a: ArmoryNode) -> u64 {
+    let pos: BlockCoord = a.pos
+    if w.armory_index.lookup(pos) is .Some(idx) {
+        w.armories[idx] = move a
+        w.revision += 1u64
+        return idx
+    }
+    let idx: u64 = w.armories.len()
+    w.armories.push(move a)
+    w.armory_index.insert(pos, idx)
+    w.revision += 1u64
+    idx
+}
+
+/// Removes and returns the `ArmoryNode` at `pos`.
+pub fn FsWorld.remove_armory(mut w: FsWorld, pos: BlockCoord) -> Option<ArmoryNode> {
+    let .Some(idx) = w.armory_index.lookup(pos) else { return .None }
+    let last: u64 = w.armories.len() - 1u64
+    let _ = w.armory_index.remove(pos)
+    let removed: ArmoryNode = if idx == last {
+        try { w.armories.pop()? } catch { NotFound { .. } => return .None }
+    } else {
+        let tail: ArmoryNode = try { w.armories.pop()? } catch { NotFound { .. } => return .None }
+        let tp: BlockCoord = tail.pos
+        let old: ArmoryNode = ArmoryNode {
+            pos: w.armories[idx].pos,
+            facing: w.armories[idx].facing,
+            entries: clone_armory_entries(w.armories[idx].entries.view_of()),
+        }
+        w.armories[idx] = move tail
+        w.armory_index.insert(tp, idx)
+        old
+    }
+    w.revision += 1u64
+    .Some(removed)
+}
+
+/// Stores a broken Armory Cabinet's entries in `armory_vaults` and returns its unique `vault_id`.
+pub fn FsWorld.store_armory_vault(mut w: FsWorld, move entries: Vec<ArmoryEntry>) -> u64 {
+    let id: u64 = w.next_vault_id
+    w.next_vault_id += 1u64
+    while id == 0u64 || w.armory_vaults.contains(id) {
+        id = w.next_vault_id
+        w.next_vault_id += 1u64
+    }
+    w.armory_vaults.insert(id, move entries)
+    w.revision += 1u64
+    id
+}
+
+/// Retrieves an Armory Cabinet vault; consumes it in Survival (`clone_only == false`)
+/// to guarantee zero dupes, or clones it in Creative (`clone_only == true`).
+pub fn FsWorld.take_armory_vault(mut w: FsWorld, vault_id: u64, clone_only: bool) -> Vec<ArmoryEntry> {
+    if vault_id == 0u64 { return Vec.new<ArmoryEntry>() }
+    if clone_only {
+        match w.armory_vaults.get_view(vault_id) {
+            .Some(v) => return clone_armory_entries(v.view_of()),
+            .None => return Vec.new<ArmoryEntry>(),
+        }
+    }
+    match w.armory_vaults.remove(vault_id) {
+        .Some(v) => {
+            w.revision += 1u64
+            v
+        }
+        .None => Vec.new<ArmoryEntry>(),
+    }
+}
+
+/// Allocates a new unique Ender Drawer frequency string.
+pub fn FsWorld.alloc_ender_freq(mut w: FsWorld, pos: BlockCoord, tick: u64) -> str {
+    let seq: u64 = w.next_freq_seq
+    w.next_freq_seq += 1u64
+    let f: str = make_ender_frequency(seq, pos, tick)
+    if !w.ender.contains(f) {
+        w.ender.insert(f.clone(), EnderEntry.empty())
+    }
+    f
+}
+
+/// Reads an `EnderEntry` (returns empty if not yet created).
+pub fn FsWorld.get_ender(w: FsWorld, freq: str) -> EnderEntry {
+    if freq.is_empty() { return EnderEntry.empty() }
+    w.ender.lookup(freq) ?? EnderEntry.empty()
+}
+
+/// Writes an `EnderEntry` and bumps `revision`.
+pub fn FsWorld.set_ender(mut w: FsWorld, freq: str, entry: EnderEntry) {
+    if freq.is_empty() { return }
+    w.ender.insert(freq.clone(), entry)
+    w.revision += 1u64
+}
+
+/// Returns `true` when node `ni` is void-enabled (checks shared `EnderEntry` for Ender Drawers).
+pub fn FsWorld.node_is_void(w: FsWorld, ni: u64) -> bool {
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if sp.kind == .EnderDrawer {
+        return w.get_ender(w.nodes[ni].ender_freq).void_items
+    }
+    w.nodes[ni].has_local_void()
+}
+
+/// Returns `true` when node `ni` is locked (checks shared `EnderEntry` for Ender Drawers).
+pub fn FsWorld.node_is_locked(w: FsWorld, ni: u64) -> bool {
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if sp.kind == .EnderDrawer {
+        return w.get_ender(w.nodes[ni].ender_freq).locked
+    }
+    w.nodes[ni].locked
+}
+
+/// Returns `true` when node `ni` has nothing worth saving in `functionalstorage:tile`.
+pub fn FsWorld.node_is_everything_empty(w: FsWorld, ni: u64) -> bool {
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if w.nodes[ni].priority != 0i32 { return false }
+    if w.nodes[ni].has_any_upgrades() { return false }
+    if w.nodes[ni].options != DrawerOptions.defaults() { return false }
+    match sp.kind {
+        .StandardDrawer => {
+            if w.nodes[ni].locked { return false }
+            let i: u64 = 0u64
+            while i < sp.slots.to_u64() {
+                if !w.nodes[ni].slots[i].is_empty() { return false }
+                i += 1u64
+            }
+            true
+        }
+        .CompactingDrawer => !w.nodes[ni].locked && !w.nodes[ni].comp_is_setup() && w.nodes[ni].comp_amount == 0i64,
+        .SimpleCompactingDrawer => !w.nodes[ni].locked && !w.nodes[ni].comp_is_setup() && w.nodes[ni].comp_amount == 0i64,
+        .FluidDrawer => {
+            if w.nodes[ni].locked { return false }
+            let i: u64 = 0u64
+            while i < sp.slots.to_u64() {
+                if w.nodes[ni].tanks[i].fluid_hash != 0u64 && w.nodes[ni].tanks[i].amount > 0i64 { return false }
+                i += 1u64
+            }
+            true
+        }
+        .EnderDrawer => {
+            let e: EnderEntry = w.get_ender(w.nodes[ni].ender_freq)
+            e.slot.is_empty() && !e.locked && !e.void_items
+        }
+        _ => true,
+    }
+}
+
+/// Returns the number of exposed item-handler slots for an item drawer node
+/// (includes `+1` virtual void slot when void-enabled, matching upstream).
+pub fn FsWorld.item_slot_count(w: FsWorld, ni: u64) -> u64 {
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if !block_is_item_drawer(sp) { return 0u64 }
+    let base: u64 = sp.slots.to_u64()
+    if w.node_is_void(ni) { base + 1u64 } else { base }
+}
+
+/// Returns `(item_hash, meta_id, max_stack, display_amount, capacity)` for slot `s` of an item drawer.
+pub fn FsWorld.item_slot_view(w: FsWorld, ni: u64, s: u64, cfg: FsConfig, ic: ItemCatalog, ids: IdCatalog) -> (u64, u32, u16, i64, i64) {
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if s >= sp.slots.to_u64() {
+        return (0u64, 0u32, 64u16, 0i64, FS_I32_MAX)
+    }
+    let creative: bool = w.nodes[ni].is_creative()
+    match sp.kind {
+        .StandardDrawer => {
+            let bs: BigSlot = w.nodes[ni].slots[s]
+            let cap: i64 = w.nodes[ni].std_slot_limit(s, bs.max_stack, cfg)
+            let amt: i64 = if creative && !bs.is_empty() { FS_I32_MAX } else { bs.amount }
+            (bs.item_hash, bs.meta_id, bs.max_stack, amt, cap)
+        }
+        .CompactingDrawer => {
+            let cr: CompResult = w.nodes[ni].comp_results[s]
+            let cap: i64 = w.nodes[ni].comp_slot_limit(s, cfg)
+            let nd: i64 = if cr.needed < 1i64 { 1i64 } else { cr.needed }
+            let amt: i64 = if cr.is_empty() { 0i64 } else if creative { FS_I32_MAX } else { w.nodes[ni].comp_amount / nd }
+            let ms: u16 = ic.max_stack_of(ids, cr.item_hash)
+            (cr.item_hash, cr.meta_id, ms, amt, cap)
+        }
+        .SimpleCompactingDrawer => {
+            let cr: CompResult = w.nodes[ni].comp_results[s]
+            let cap: i64 = w.nodes[ni].comp_slot_limit(s, cfg)
+            let nd: i64 = if cr.needed < 1i64 { 1i64 } else { cr.needed }
+            let amt: i64 = if cr.is_empty() { 0i64 } else if creative { FS_I32_MAX } else { w.nodes[ni].comp_amount / nd }
+            let ms: u16 = ic.max_stack_of(ids, cr.item_hash)
+            (cr.item_hash, cr.meta_id, ms, amt, cap)
+        }
+        .EnderDrawer => {
+            let e: EnderEntry = w.get_ender(w.nodes[ni].ender_freq)
+            let cap: i64 = ender_slot_limit(e.slot.max_stack)
+            (e.slot.item_hash, e.slot.meta_id, e.slot.max_stack, e.slot.amount, cap)
+        }
+        _ => (0u64, 0u32, 64u16, 0i64, 0i64),
+    }
+}
+
+/// Inserts up to `amount` of `(item_hash, meta_id, max_stack)` into slot `slot` of
+/// an item drawer node (`ni`). When `allow_locked_seed` is `true` (direct player RMB
+/// on a locked empty slot), binds the template first. When `rearrange_comp` is `true`,
+/// an unconfigured compacting drawer rearranges tiers to maximize slot usage.
+/// Returns the accepted count (`0..=amount`). Strictly side-effect-free when `simulate`.
+pub fn FsWorld.insert_item_slot(
+    mut w: FsWorld,
+    ni: u64,
+    slot: u64,
+    item_hash: u64,
+    meta_id: u32,
+    max_stack: u16,
+    amount: i64,
+    simulate: bool,
+    allow_locked_seed: bool,
+    rearrange_comp: bool,
+    cfg: FsConfig,
+    tp: TagPolicy,
+    reg: CompTierRegistry,
+    ic: ItemCatalog,
+) -> i64 {
+    if item_hash == 0u64 || amount <= 0i64 || ni >= w.nodes.len() { return 0i64 }
+    let req: i64 = if amount > FS_I32_MAX { FS_I32_MAX } else { amount }
+    let ms: u16 = if max_stack == 0u16 { 64u16 } else { max_stack }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    let creative: bool = w.nodes[ni].is_creative()
+    if !tp.can_store_item(item_hash, creative) { return 0i64 }
+
+    if sp.kind == .StandardDrawer {
+        let is_void: bool = w.nodes[ni].has_local_void()
+        let locked: bool = w.nodes[ni].locked
+        let n: u64 = sp.slots.to_u64()
+        let void_valid: bool = false
+        let vi: u64 = 0u64
+        while vi < n {
+            let bs: BigSlot = w.nodes[ni].slots[vi]
+            if bs.item_hash == item_hash && bs.meta_id == meta_id { void_valid = true; break }
+            vi += 1u64
+        }
+        // Extra virtual void slot has no backing BigSlot (safe even with creative vending!).
+        if is_void && slot == n {
+            return if void_valid { req } else { 0i64 }
+        }
+        if slot >= n { return 0i64 }
+        let bs: BigSlot = w.nodes[ni].slots[slot]
+        let can_ins: bool = if bs.is_empty() {
+            !locked || allow_locked_seed
+        } else {
+            bs.item_hash == item_hash && bs.meta_id == meta_id
+        }
+        if creative {
+            if bs.amount <= 0i64 && can_ins {
+                if !simulate {
+                    // Keep real amount bounded by non-creative limit so removing CreativeVending never dupes.
+                    let real_cap: i64 = clamp_floor_mul_i32(w.nodes[ni].storage_multiplier(cfg), ms.to_f64())
+                    w.nodes[ni].slots[slot] = BigSlot {
+                        item_hash: item_hash,
+                        meta_id: meta_id,
+                        max_stack: ms,
+                        amount: if req < real_cap { req } else { real_cap },
+                    }
+                    w.revision += 1u64
+                }
+                return req
+            }
+            if bs.item_hash == item_hash && bs.meta_id == meta_id {
+                return req
+            }
+            return 0i64
+        }
+        if !can_ins { return 0i64 }
+        let limit: i64 = w.nodes[ni].std_slot_limit(slot, ms, cfg)
+        let space: i64 = if limit > bs.amount { limit - bs.amount } else { 0i64 }
+        let accepted: i64 = if is_void { req } else if req < space { req } else { space }
+        if accepted <= 0i64 { return 0i64 }
+        if !simulate {
+            let new_amt: i64 = if bs.amount + accepted > limit { limit } else { bs.amount + accepted }
+            w.nodes[ni].slots[slot] = BigSlot { item_hash: item_hash, meta_id: meta_id, max_stack: ms, amount: new_amt }
+            w.revision += 1u64
+        }
+        return accepted
+    }
+
+    if sp.kind == .EnderDrawer {
+        let freq: str = w.nodes[ni].ender_freq.clone()
+        let e: EnderEntry = w.get_ender(freq)
+        let matches: bool = e.slot.item_hash == item_hash && e.slot.meta_id == meta_id
+        if e.void_items && slot == 1u64 {
+            return if matches { req } else { 0i64 }
+        }
+        if slot != 0u64 { return 0i64 }
+        let can_ins: bool = if e.slot.is_empty() { !e.locked || allow_locked_seed } else { matches }
+        if !can_ins { return 0i64 }
+        let limit: i64 = ender_slot_limit(ms)
+        let space: i64 = if limit > e.slot.amount { limit - e.slot.amount } else { 0i64 }
+        let accepted: i64 = if e.void_items { req } else if req < space { req } else { space }
+        if accepted <= 0i64 { return 0i64 }
+        if !simulate {
+            let ne: EnderEntry = e
+            let new_amt: i64 = if e.slot.amount + accepted > limit { limit } else { e.slot.amount + accepted }
+            ne.slot = BigSlot { item_hash: item_hash, meta_id: meta_id, max_stack: ms, amount: new_amt }
+            w.set_ender(freq, ne)
+        }
+        return accepted
+    }
+
+    if sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer {
+        let is_void: bool = w.nodes[ni].has_local_void()
+        let locked: bool = w.nodes[ni].locked
+        let n: u64 = sp.slots.to_u64()
+        let setup_now: bool = w.nodes[ni].comp_is_setup()
+        let res: [CompResult; 3] = w.nodes[ni].comp_results
+        let cfg_cnt: u8 = w.nodes[ni].comp_configured
+        let void_valid: bool = false
+        let vi: u64 = 0u64
+        while vi < n {
+            if res[vi].item_hash == item_hash && res[vi].meta_id == meta_id { void_valid = true; break }
+            vi += 1u64
+        }
+        if is_void && slot == n {
+            return if void_valid { req } else { 0i64 }
+        }
+        if slot >= n { return 0i64 }
+        if creative && void_valid {
+            return req
+        }
+        let target_slot: u64 = slot
+        let did_setup: bool = false
+        if !setup_now {
+            if locked && !allow_locked_seed { return 0i64 }
+            let seed_s: i32 = if rearrange_comp { -1i32 } else { slot.to_i32() }
+            let (nr, nc): ([CompResult; 3], u8) = reg.setup(item_hash, meta_id, sp.slots, seed_s, ic)
+            res = nr
+            cfg_cnt = nc
+            did_setup = true
+            if rearrange_comp {
+                let k: u64 = 0u64
+                while k < n {
+                    if res[k].item_hash == item_hash && res[k].meta_id == meta_id {
+                        target_slot = k
+                        break
+                    }
+                    k += 1u64
+                }
+            }
+        }
+        let cr: CompResult = res[target_slot]
+        if cr.is_empty() || cr.item_hash != item_hash || cr.meta_id != meta_id { return 0i64 }
+        let needed: i64 = if cr.needed < 1i64 { 1i64 } else { cr.needed }
+        let base_units: f64 = if cfg_cnt == 2u8 { 576.0f64 } else { 5184.0f64 }
+        let total_cap: i64 = clamp_floor_mul_i32(w.nodes[ni].storage_multiplier(cfg), base_units)
+        let cur_amt: i64 = w.nodes[ni].comp_amount
+        let avail_base: i64 = if total_cap > cur_amt { total_cap - cur_amt } else { 0i64 }
+        let fit: i64 = avail_base / needed
+        let accepted: i64 = if creative || is_void { req } else if req < fit { req } else { fit }
+        if accepted <= 0i64 { return 0i64 }
+        if !simulate {
+            if did_setup {
+                w.nodes[ni].comp_results = res
+                w.nodes[ni].comp_configured = cfg_cnt
+                w.nodes[ni].comp_parent = 0u64
+                w.nodes[ni].comp_parent_meta = 0u32
+                let k: u64 = 0u64
+                while k < n {
+                    if !res[k].is_empty() {
+                        w.nodes[ni].comp_parent = res[k].item_hash
+                        w.nodes[ni].comp_parent_meta = res[k].meta_id
+                        break
+                    }
+                    k += 1u64
+                }
+                w.nodes[ni].comp_checked = true
+            }
+            let add_units: i64 = if accepted > fit { avail_base } else { accepted * needed }
+            let next_amt: i64 = cur_amt + add_units
+            w.nodes[ni].comp_amount = if next_amt > total_cap { total_cap } else { next_amt }
+            w.revision += 1u64
+        }
+        return accepted
+    }
+    0i64
+}
+
+/// Inserts up to `amount` into any matching slot of an item drawer (matching slots first,
+/// then empty slots if `allow_empty`, then void slot if applicable).
+pub fn FsWorld.insert_item_any(
+    mut w: FsWorld,
+    ni: u64,
+    item_hash: u64,
+    meta_id: u32,
+    max_stack: u16,
+    amount: i64,
+    simulate: bool,
+    allow_empty: bool,
+    cfg: FsConfig,
+    tp: TagPolicy,
+    reg: CompTierRegistry,
+    ic: ItemCatalog,
+) -> i64 {
+    if item_hash == 0u64 || amount <= 0i64 || ni >= w.nodes.len() { return 0i64 }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if !block_is_item_drawer(sp) { return 0i64 }
+    let n: u64 = sp.slots.to_u64()
+    if sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer {
+        if w.nodes[ni].comp_is_setup() {
+            let i: u64 = 0u64
+            while i < n {
+                let cr: CompResult = w.nodes[ni].comp_results[i]
+                if cr.item_hash == item_hash && cr.meta_id == meta_id {
+                    return w.insert_item_slot(ni, i, item_hash, meta_id, max_stack, amount, simulate, false, false, cfg, tp, reg, ic)
+                }
+                i += 1u64
+            }
+            return 0i64
+        }
+        if !allow_empty { return 0i64 }
+        return w.insert_item_slot(ni, 0u64, item_hash, meta_id, max_stack, amount, simulate, false, true, cfg, tp, reg, ic)
+    }
+    let rem: i64 = amount
+    let moved: i64 = 0i64
+    // Pass 1: already-populated/matching slots.
+    let i: u64 = 0u64
+    while i < n && rem > 0i64 {
+        let matches: bool = if sp.kind == .EnderDrawer {
+            let e: EnderEntry = w.get_ender(w.nodes[ni].ender_freq)
+            e.slot.item_hash == item_hash && e.slot.meta_id == meta_id
+        } else {
+            let bs: BigSlot = w.nodes[ni].slots[i]
+            bs.item_hash == item_hash && bs.meta_id == meta_id
+        }
+        if matches {
+            let got: i64 = w.insert_item_slot(ni, i, item_hash, meta_id, max_stack, rem, simulate, false, false, cfg, tp, reg, ic)
+            moved += got
+            rem -= got
+        }
+        i += 1u64
+    }
+    // Pass 2: empty slots (if allowed).
+    if allow_empty && rem > 0i64 {
+        let j: u64 = 0u64
+        while j < n && rem > 0i64 {
+            let empty: bool = if sp.kind == .EnderDrawer {
+                w.get_ender(w.nodes[ni].ender_freq).slot.is_empty()
+            } else {
+                w.nodes[ni].slots[j].is_empty()
+            }
+            if empty {
+                let got: i64 = w.insert_item_slot(ni, j, item_hash, meta_id, max_stack, rem, simulate, false, false, cfg, tp, reg, ic)
+                moved += got
+                rem -= got
+            }
+            j += 1u64
+        }
+    }
+    moved
+}
+
+/// Extracts up to `amount` from slot `slot` of an item drawer node (`ni`).
+/// If `want_hash != 0`, requires exact `(want_hash, want_meta)` match.
+/// Returns the extracted `FsStack` (empty if nothing extracted).
+pub fn FsWorld.extract_item_slot(
+    mut w: FsWorld,
+    ni: u64,
+    slot: u64,
+    want_hash: u64,
+    want_meta: u32,
+    amount: i64,
+    simulate: bool,
+    ic: ItemCatalog,
+    ids: IdCatalog,
+) -> FsStack {
+    if amount <= 0i64 || ni >= w.nodes.len() { return FsStack.empty() }
+    let req: i64 = if amount > FS_I32_MAX { FS_I32_MAX } else { amount }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if slot >= sp.slots.to_u64() { return FsStack.empty() }
+    let creative: bool = w.nodes[ni].is_creative()
+
+    if sp.kind == .StandardDrawer {
+        let bs: BigSlot = w.nodes[ni].slots[slot]
+        if bs.is_empty() { return FsStack.empty() }
+        if want_hash != 0u64 && (bs.item_hash != want_hash || bs.meta_id != want_meta) {
+            return FsStack.empty()
+        }
+        if creative {
+            return FsStack.new(bs.item_hash, bs.meta_id, bs.max_stack, req)
+        }
+        let take: i64 = if req < bs.amount { req } else { bs.amount }
+        if take <= 0i64 { return FsStack.empty() }
+        if !simulate {
+            let rem: i64 = bs.amount - take
+            if rem == 0i64 && !w.nodes[ni].locked {
+                w.nodes[ni].slots[slot] = BigSlot.empty()
+            } else {
+                w.nodes[ni].slots[slot].amount = rem
+            }
+            w.revision += 1u64
+        }
+        return FsStack.new(bs.item_hash, bs.meta_id, bs.max_stack, take)
+    }
+
+    if sp.kind == .EnderDrawer {
+        if slot != 0u64 { return FsStack.empty() }
+        let freq: str = w.nodes[ni].ender_freq.clone()
+        let e: EnderEntry = w.get_ender(freq)
+        if e.slot.is_empty() { return FsStack.empty() }
+        if want_hash != 0u64 && (e.slot.item_hash != want_hash || e.slot.meta_id != want_meta) {
+            return FsStack.empty()
+        }
+        let take: i64 = if req < e.slot.amount { req } else { e.slot.amount }
+        if take <= 0i64 { return FsStack.empty() }
+        if !simulate {
+            let ne: EnderEntry = e
+            let rem: i64 = e.slot.amount - take
+            if rem == 0i64 && !e.locked {
+                ne.slot = BigSlot.empty()
+            } else {
+                ne.slot.amount = rem
+            }
+            w.set_ender(freq, ne)
+        }
+        return FsStack.new(e.slot.item_hash, e.slot.meta_id, e.slot.max_stack, take)
+    }
+
+    if sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer {
+        let cr: CompResult = w.nodes[ni].comp_results[slot]
+        if cr.is_empty() { return FsStack.empty() }
+        if want_hash != 0u64 && (cr.item_hash != want_hash || cr.meta_id != want_meta) {
+            return FsStack.empty()
+        }
+        let ms: u16 = ic.max_stack_of(ids, cr.item_hash)
+        if creative {
+            return FsStack.new(cr.item_hash, cr.meta_id, ms, req)
+        }
+        let needed: i64 = if cr.needed < 1i64 { 1i64 } else { cr.needed }
+        let avail: i64 = w.nodes[ni].comp_amount / needed
+        let take: i64 = if req < avail { req } else { avail }
+        if take <= 0i64 { return FsStack.empty() }
+        if !simulate {
+            w.nodes[ni].comp_amount -= take * needed
+            if w.nodes[ni].comp_amount == 0i64 {
+                w.nodes[ni].comp_reset_if_unlocked()
+            }
+            w.revision += 1u64
+        }
+        return FsStack.new(cr.item_hash, cr.meta_id, ms, take)
+    }
+    FsStack.empty()
+}
+
+/// Inserts up to `amount` mB of `fluid_hash` into tank `tank` of a `FluidDrawer`.
+/// Returns accepted mB.
+@budget(max_heap_allocs: 0)
+pub fn FsWorld.insert_fluid_tank(
+    mut w: FsWorld,
+    ni: u64,
+    tank: u64,
+    fluid_hash: u64,
+    amount: i64,
+    simulate: bool,
+    cfg: FsConfig,
+    tp: TagPolicy,
+) -> i64 {
+    if fluid_hash == 0u64 || amount <= 0i64 || ni >= w.nodes.len() { return 0i64 }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if sp.kind != .FluidDrawer || tank >= sp.slots.to_u64() { return 0i64 }
+    if !tp.can_store_fluid(fluid_hash) { return 0i64 }
+    let req: i64 = if amount > FS_I32_MAX { FS_I32_MAX } else { amount }
+    let t: FluidTank = w.nodes[ni].tanks[tank]
+    if w.nodes[ni].locked && t.filter_hash != fluid_hash { return 0i64 }
+    if t.fluid_hash != 0u64 && t.fluid_hash != fluid_hash { return 0i64 }
+    let creative: bool = w.nodes[ni].is_creative()
+    let is_void: bool = w.nodes[ni].has_local_void()
+    let real_cap: i64 = clamp_floor_mul_i32(w.nodes[ni].storage_multiplier(cfg), 1000.0f64)
+    let space: i64 = if real_cap > t.amount { real_cap - t.amount } else { 0i64 }
+    let accepted: i64 = if creative {
+        req
+    } else if is_void && (space > 0i64 || t.fluid_hash != 0u64) {
+        req
+    } else if req < space {
+        req
+    } else {
+        space
+    }
+    if accepted <= 0i64 { return 0i64 }
+    if !simulate {
+        let nt: FluidTank = t
+        nt.fluid_hash = fluid_hash
+        if creative {
+            if nt.amount == 0i64 { nt.amount = if req < real_cap { req } else { 1i64 } }
+        } else {
+            let next: i64 = t.amount + accepted
+            nt.amount = if next > real_cap { real_cap } else { next }
+        }
+        w.nodes[ni].tanks[tank] = nt
+        w.revision += 1u64
+    }
+    accepted
+}
+
+/// Inserts up to `amount` mB of `fluid_hash` into any compatible tank of a `FluidDrawer`.
+@budget(max_heap_allocs: 0)
+pub fn FsWorld.insert_fluid_any(
+    mut w: FsWorld,
+    ni: u64,
+    fluid_hash: u64,
+    amount: i64,
+    simulate: bool,
+    cfg: FsConfig,
+    tp: TagPolicy,
+) -> i64 {
+    if fluid_hash == 0u64 || amount <= 0i64 || ni >= w.nodes.len() { return 0i64 }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if sp.kind != .FluidDrawer { return 0i64 }
+    let n: u64 = sp.slots.to_u64()
+    let rem: i64 = amount
+    let moved: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n && rem > 0i64 {
+        let t: FluidTank = w.nodes[ni].tanks[i]
+        if t.fluid_hash == fluid_hash || (w.nodes[ni].locked && t.filter_hash == fluid_hash) {
+            let got: i64 = w.insert_fluid_tank(ni, i, fluid_hash, rem, simulate, cfg, tp)
+            moved += got
+            rem -= got
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < n && rem > 0i64 {
+        let t: FluidTank = w.nodes[ni].tanks[j]
+        if t.fluid_hash == 0u64 {
+            let got: i64 = w.insert_fluid_tank(ni, j, fluid_hash, rem, simulate, cfg, tp)
+            moved += got
+            rem -= got
+        }
+        j += 1u64
+    }
+    moved
+}
+
+/// Extracts up to `amount` mB from tank `tank` of a `FluidDrawer`.
+/// If `want_fluid != 0`, requires exact match. Returns `(fluid_hash, extracted_mb)`.
+@budget(max_heap_allocs: 0)
+pub fn FsWorld.extract_fluid_tank(
+    mut w: FsWorld,
+    ni: u64,
+    tank: u64,
+    want_fluid: u64,
+    amount: i64,
+    simulate: bool,
+) -> (u64, i64) {
+    if amount <= 0i64 || ni >= w.nodes.len() { return (0u64, 0i64) }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if sp.kind != .FluidDrawer || tank >= sp.slots.to_u64() { return (0u64, 0i64) }
+    let t: FluidTank = w.nodes[ni].tanks[tank]
+    if t.fluid_hash == 0u64 { return (0u64, 0i64) }
+    if want_fluid != 0u64 && t.fluid_hash != want_fluid { return (0u64, 0i64) }
+    let req: i64 = if amount > FS_I32_MAX { FS_I32_MAX } else { amount }
+    let creative: bool = w.nodes[ni].is_creative()
+    let take: i64 = if creative { req } else if req < t.amount { req } else { t.amount }
+    if take <= 0i64 { return (0u64, 0i64) }
+    if !simulate && !creative {
+        let rem: i64 = t.amount - take
+        w.nodes[ni].tanks[tank].amount = rem
+        if rem == 0i64 {
+            w.nodes[ni].tanks[tank].fluid_hash = 0u64
+        }
+        w.revision += 1u64
+    }
+    (t.fluid_hash, take)
+}
+
+/// Sets lock state on a single node (updates fluid filters and shared EnderEntry;
+/// clears zero-amount unlocked standard/compacting templates when unlocking).
+pub fn FsWorld.set_node_locked(mut w: FsWorld, ni: u64, locked: bool) {
+    if ni >= w.nodes.len() { return }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    w.nodes[ni].locked = locked
+    if sp.kind == .FluidDrawer {
+        let i: u64 = 0u64
+        while i < sp.slots.to_u64() {
+            w.nodes[ni].tanks[i].filter_hash = if locked { w.nodes[ni].tanks[i].fluid_hash } else { 0u64 }
+            i += 1u64
+        }
+    } else if sp.kind == .EnderDrawer {
+        let freq: str = w.nodes[ni].ender_freq.clone()
+        let e: EnderEntry = w.get_ender(freq)
+        e.locked = locked
+        if !locked && e.slot.amount == 0i64 {
+            e.slot = BigSlot.empty()
+        }
+        w.set_ender(freq, e)
+    } else if sp.kind == .StandardDrawer && !locked {
+        let i: u64 = 0u64
+        while i < sp.slots.to_u64() {
+            if w.nodes[ni].slots[i].amount == 0i64 {
+                w.nodes[ni].slots[i] = BigSlot.empty()
+            }
+            i += 1u64
+        }
+    } else if (sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer) && !locked {
+        if w.nodes[ni].comp_amount == 0i64 && !w.nodes[ni].is_creative() {
+            w.nodes[ni].comp_reset_if_unlocked()
+        }
+    }
+    w.revision += 1u64
+}
+
+/// Toggles lock on `pos` (propagating to all linked drawers for Controller / Extension).
+/// Returns the list of coordinates whose `locked` blockstate changed.
+pub fn FsWorld.toggle_locking(mut w: FsWorld, pos: BlockCoord) -> Vec<BlockCoord> {
+    let changed: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    let .Some(ni) = w.find_node(pos) else { return changed }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if sp.kind == .ControllerExtension {
+        let next_ext: bool = !w.nodes[ni].locked
+        w.set_node_locked(ni, next_ext)
+        changed.push(pos)
+        if w.nodes[ni].has_controller {
+            let cp: BlockCoord = w.nodes[ni].controller_pos
+            let more: Vec<BlockCoord> = w.toggle_locking(cp)
+            let i: u64 = 0u64
+            while i < more.len() { changed.push(more[i]); i += 1u64 }
+        }
+        return changed
+    }
+    let next: bool = !w.node_is_locked(ni)
+    w.set_node_locked(ni, next)
+    changed.push(pos)
+    if sp.kind == .Controller {
+        let conn: Vec<BlockCoord> = Vec.with_capacity<BlockCoord>(w.nodes[ni].connected.len())
+        let i: u64 = 0u64
+        while i < w.nodes[ni].connected.len() { conn.push(w.nodes[ni].connected[i]); i += 1u64 }
+        let j: u64 = 0u64
+        while j < conn.len() {
+            if w.find_node(conn[j]) is .Some(ci) {
+                if block_spec(w.nodes[ci].block_idx).kind != .Controller {
+                    w.set_node_locked(ci, next)
+                    changed.push(conn[j])
+                }
+            }
+            j += 1u64
+        }
+    }
+    changed
+}
+
+/// Toggles a `ConfigurationAction` option on `pos` (propagating for Controller / Extension).
+/// Returns the resulting `indicator` mode (`0..=3`).
+pub fn FsWorld.toggle_option(mut w: FsWorld, pos: BlockCoord, act: ConfigAction) -> u8 {
+    let .Some(ni) = w.find_node(pos) else { return 0u8 }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    w.nodes[ni].options.toggle(act)
+    let src: DrawerOptions = w.nodes[ni].options
+    w.revision += 1u64
+    if sp.kind == .ControllerExtension && w.nodes[ni].has_controller {
+        let cp: BlockCoord = w.nodes[ni].controller_pos
+        return w.toggle_option(cp, act)
+    }
+    if sp.kind == .Controller {
+        let conn: Vec<BlockCoord> = Vec.with_capacity<BlockCoord>(w.nodes[ni].connected.len())
+        let i: u64 = 0u64
+        while i < w.nodes[ni].connected.len() { conn.push(w.nodes[ni].connected[i]); i += 1u64 }
+        let j: u64 = 0u64
+        while j < conn.len() {
+            if w.find_node(conn[j]) is .Some(ci) {
+                if block_spec(w.nodes[ci].block_idx).kind != .Controller {
+                    w.nodes[ci].options.copy_from(src, act)
+                }
+            }
+            j += 1u64
+        }
+    }
+    src.indicator
+}
+
+/// Rebuilds and sorts a controller's `connected` list (pruning missing/out-of-range
+/// nodes, deduplicating, sorting by `priority DESC, dist_sq ASC`).
+pub fn FsWorld.controller_rebuild(mut w: FsWorld, ctrl_pos: BlockCoord, cfg: FsConfig) {
+    let .Some(ci) = w.find_node(ctrl_pos) else { return }
+    if block_spec(w.nodes[ci].block_idx).kind != .Controller { return }
+    let range: f64 = w.nodes[ci].storage_multiplier(cfg)
+    let valid: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    let i: u64 = 0u64
+    while i < w.nodes[ci].connected.len() {
+        let p: BlockCoord = w.nodes[ci].connected[i]
+        i += 1u64
+        if p == ctrl_pos || !ctrl_pos.in_controller_range(p, range) {
+            if w.find_node(p) is .Some(di) {
+                if w.nodes[di].has_controller && w.nodes[di].controller_pos == ctrl_pos {
+                    w.nodes[di].has_controller = false
+                }
+            }
+            continue
+        }
+        let .Some(di) = w.find_node(p) else { continue }
+        if !block_is_linkable(block_spec(w.nodes[di].block_idx)) { continue }
+        let dup: bool = false
+        let k: u64 = 0u64
+        while k < valid.len() { if valid[k] == p { dup = true; break }; k += 1u64 }
+        if !dup { valid.push(p) }
+    }
+    // Insertion sort by (priority DESC, dist_sq ASC, x, y, z).
+    let a: u64 = 1u64
+    while a < valid.len() {
+        let key: BlockCoord = valid[a]
+        let kp: i32 = match w.find_node(key) { .Some(di) => w.nodes[di].priority, .None => 0i32 }
+        let kd: i64 = key.dist_sq(ctrl_pos)
+        let b: u64 = a
+        while b > 0u64 {
+            let prev: BlockCoord = valid[b - 1u64]
+            let pp: i32 = match w.find_node(prev) { .Some(di) => w.nodes[di].priority, .None => 0i32 }
+            let pd: i64 = prev.dist_sq(ctrl_pos)
+            let before: bool = kp > pp || (kp == pp && kd < pd)
+            if !before { break }
+            valid[b] = prev
+            b -= 1u64
+        }
+        valid[b] = key
+        a += 1u64
+    }
+    w.nodes[ci].connected = move valid
+    w.revision += 1u64
+}
+
+/// Unlinks a single position from `ctrl_pos`.
+pub fn FsWorld.controller_unlink_one(mut w: FsWorld, ctrl_pos: BlockCoord, target: BlockCoord, cfg: FsConfig) -> bool {
+    let .Some(ci) = w.find_node(ctrl_pos) else { return false }
+    if block_spec(w.nodes[ci].block_idx).kind != .Controller { return false }
+    let did: bool = false
+    let out: Vec<BlockCoord> = Vec.with_capacity<BlockCoord>(w.nodes[ci].connected.len())
+    let i: u64 = 0u64
+    while i < w.nodes[ci].connected.len() {
+        let p: BlockCoord = w.nodes[ci].connected[i]
+        if p == target { did = true } else { out.push(p) }
+        i += 1u64
+    }
+    w.nodes[ci].connected = move out
+    if w.find_node(target) is .Some(ti) {
+        if w.nodes[ti].has_controller && w.nodes[ti].controller_pos == ctrl_pos {
+            w.nodes[ti].has_controller = false
+            did = true
+        }
+    }
+    if did { w.controller_rebuild(ctrl_pos, cfg) }
+    did
+}
+
+/// Links or unlinks `targets` on `ctrl_pos` (matches `StorageControllerTile.addConnectedDrawers`).
+pub fn FsWorld.controller_link(mut w: FsWorld, ctrl_pos: BlockCoord, action: ActionMode, targets: [BlockCoord], cfg: FsConfig) -> bool {
+    let .Some(ci) = w.find_node(ctrl_pos) else { return false }
+    if block_spec(w.nodes[ci].block_idx).kind != .Controller { return false }
+    let range: f64 = w.nodes[ci].storage_multiplier(cfg)
+    let did: bool = false
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let tp: BlockCoord = targets[i]
+        i += 1u64
+        if tp == ctrl_pos { continue }
+        if action == .Add {
+            if !ctrl_pos.in_controller_range(tp, range) { continue }
+            let .Some(ti) = w.find_node(tp) else { continue }
+            if !block_is_linkable(block_spec(w.nodes[ti].block_idx)) { continue }
+            // Detach from any previous different controller first.
+            if w.nodes[ti].has_controller && w.nodes[ti].controller_pos != ctrl_pos {
+                let old_cp: BlockCoord = w.nodes[ti].controller_pos
+                let _ = w.controller_unlink_one(old_cp, tp, cfg)
+            }
+            w.nodes[ti].has_controller = true
+            w.nodes[ti].controller_pos = ctrl_pos
+            let exists: bool = false
+            let k: u64 = 0u64
+            while k < w.nodes[ci].connected.len() {
+                if w.nodes[ci].connected[k] == tp { exists = true; break }
+                k += 1u64
+            }
+            if !exists {
+                w.nodes[ci].connected.push(tp)
+                did = true
+            }
+        } else {
+            if w.controller_unlink_one(ctrl_pos, tp, cfg) {
+                did = true
+            }
+        }
+    }
+    if did { w.controller_rebuild(ctrl_pos, cfg) }
+    did
+}
+
+/// Links or unlinks all placed linkable nodes inside the inclusive box `[a, b]`
+/// (iterates `w.nodes` directly, so huge AABBs never OOM or stall the server!).
+pub fn FsWorld.controller_link_box(mut w: FsWorld, ctrl_pos: BlockCoord, action: ActionMode, a: BlockCoord, b: BlockCoord, cfg: FsConfig) -> bool {
+    if a.dim != ctrl_pos.dim || b.dim != ctrl_pos.dim { return false }
+    let x0: i32 = if a.x < b.x { a.x } else { b.x }
+    let x1: i32 = if a.x > b.x { a.x } else { b.x }
+    let y0: i32 = if a.y < b.y { a.y } else { b.y }
+    let y1: i32 = if a.y > b.y { a.y } else { b.y }
+    let z0: i32 = if a.z < b.z { a.z } else { b.z }
+    let z1: i32 = if a.z > b.z { a.z } else { b.z }
+    let hits: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        let p: BlockCoord = w.nodes[i].pos
+        if p.dim == ctrl_pos.dim && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 && p.z >= z0 && p.z <= z1 {
+            if block_is_linkable(block_spec(w.nodes[i].block_idx)) {
+                hits.push(p)
+            }
+        }
+        i += 1u64
+    }
+    w.controller_link(ctrl_pos, action, hits.view_of(), cfg)
+}
+
+/// Resolves a `Controller` or linked `ControllerExtension` to the owning controller's `BlockCoord`.
+@budget(max_heap_allocs: 0)
+pub fn FsWorld.resolve_controller(w: FsWorld, pos: BlockCoord) -> Option<BlockCoord> {
+    let .Some(ni) = w.find_node(pos) else { return .None }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if sp.kind == .Controller { return .Some(pos) }
+    if sp.kind == .ControllerExtension && w.nodes[ni].has_controller {
+        let cp: BlockCoord = w.nodes[ni].controller_pos
+        if w.find_node(cp) is .Some(ci) {
+            if block_spec(w.nodes[ci].block_idx).kind == .Controller {
+                return .Some(cp)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the ordered list of flattened item slots for a controller (deduplicating
+/// shared Ender Drawer frequencies so a frequency is never double-counted!).
+pub fn FsWorld.controller_item_slots(w: FsWorld, ctrl_pos: BlockCoord, cfg: FsConfig, include_void_slot: bool) -> Vec<CtrlSlotRef> {
+    let out: Vec<CtrlSlotRef> = Vec.new<CtrlSlotRef>()
+    let .Some(ci) = w.find_node(ctrl_pos) else { return out }
+    if block_spec(w.nodes[ci].block_idx).kind != .Controller { return out }
+    let range: f64 = w.nodes[ci].storage_multiplier(cfg)
+    let seen_ender: Set<u64> = Set.new<u64>()
+    let i: u64 = 0u64
+    while i < w.nodes[ci].connected.len() {
+        let p: BlockCoord = w.nodes[ci].connected[i]
+        i += 1u64
+        if !ctrl_pos.in_controller_range(p, range) { continue }
+        let .Some(di) = w.find_node(p) else { continue }
+        let sp: BlockSpec = block_spec(w.nodes[di].block_idx)
+        if !block_is_item_drawer(sp) { continue }
+        if sp.kind == .EnderDrawer {
+            let fh: u64 = marrow.channel_hash(w.nodes[di].ender_freq)
+            if !seen_ender.insert(fh) { continue }
+        }
+        let cnt: u64 = if include_void_slot { w.item_slot_count(di) } else { sp.slots.to_u64() }
+        let s: u64 = 0u64
+        while s < cnt {
+            out.push(CtrlSlotRef { node_idx: di, slot: s })
+            s += 1u64
+        }
+    }
+    out
+}
+
+/// Returns the ordered list of flattened fluid tanks for a controller.
+pub fn FsWorld.controller_fluid_slots(w: FsWorld, ctrl_pos: BlockCoord, cfg: FsConfig) -> Vec<CtrlSlotRef> {
+    let out: Vec<CtrlSlotRef> = Vec.new<CtrlSlotRef>()
+    let .Some(ci) = w.find_node(ctrl_pos) else { return out }
+    if block_spec(w.nodes[ci].block_idx).kind != .Controller { return out }
+    let range: f64 = w.nodes[ci].storage_multiplier(cfg)
+    let i: u64 = 0u64
+    while i < w.nodes[ci].connected.len() {
+        let p: BlockCoord = w.nodes[ci].connected[i]
+        i += 1u64
+        if !ctrl_pos.in_controller_range(p, range) { continue }
+        let .Some(di) = w.find_node(p) else { continue }
+        let sp: BlockSpec = block_spec(w.nodes[di].block_idx)
+        if sp.kind != .FluidDrawer { continue }
+        let s: u64 = 0u64
+        while s < sp.slots.to_u64() {
+            out.push(CtrlSlotRef { node_idx: di, slot: s })
+            s += 1u64
+        }
+    }
+    out
+}
+
+/// Inserts items into a controller in exact upstream order:
+/// 1) locked drawers (matching), 2) unlocked drawers (matching non-empty),
+/// 3) unlocked empty drawers (only when `allow_empty` is `true`, e.g. `PortBus` automation).
+pub fn FsWorld.controller_insert_item(
+    mut w: FsWorld,
+    ctrl_pos: BlockCoord,
+    item_hash: u64,
+    meta_id: u32,
+    max_stack: u16,
+    amount: i64,
+    simulate: bool,
+    allow_empty: bool,
+    cfg: FsConfig,
+    tp: TagPolicy,
+    reg: CompTierRegistry,
+    ic: ItemCatalog,
+) -> i64 {
+    let .Some(ci) = w.find_node(ctrl_pos) else { return 0i64 }
+    if block_spec(w.nodes[ci].block_idx).kind != .Controller || amount <= 0i64 { return 0i64 }
+    let range: f64 = w.nodes[ci].storage_multiplier(cfg)
+    let drawers: Vec<u64> = Vec.new<u64>()
+    let seen_ender: Set<u64> = Set.new<u64>()
+    let i: u64 = 0u64
+    while i < w.nodes[ci].connected.len() {
+        let p: BlockCoord = w.nodes[ci].connected[i]
+        i += 1u64
+        if !ctrl_pos.in_controller_range(p, range) { continue }
+        let .Some(di) = w.find_node(p) else { continue }
+        let sp: BlockSpec = block_spec(w.nodes[di].block_idx)
+        if !block_is_item_drawer(sp) { continue }
+        if sp.kind == .EnderDrawer {
+            let fh: u64 = marrow.channel_hash(w.nodes[di].ender_freq)
+            if !seen_ender.insert(fh) { continue }
+        }
+        drawers.push(di)
+    }
+    let rem: i64 = amount
+    let moved: i64 = 0i64
+    // Pass 1: locked matching.
+    let a: u64 = 0u64
+    while a < drawers.len() && rem > 0i64 {
+        let di: u64 = drawers[a]
+        if w.node_is_locked(di) {
+            let got: i64 = w.insert_item_any(di, item_hash, meta_id, max_stack, rem, simulate, false, cfg, tp, reg, ic)
+            moved += got
+            rem -= got
+        }
+        a += 1u64
+    }
+    // Pass 2: unlocked non-empty matching.
+    let b: u64 = 0u64
+    while b < drawers.len() && rem > 0i64 {
+        let di: u64 = drawers[b]
+        if !w.node_is_locked(di) {
+            let got: i64 = w.insert_item_any(di, item_hash, meta_id, max_stack, rem, simulate, false, cfg, tp, reg, ic)
+            moved += got
+            rem -= got
+        }
+        b += 1u64
+    }
+    // Pass 3: unlocked empty slots (automation / PortBus).
+    if allow_empty && rem > 0i64 {
+        let c: u64 = 0u64
+        while c < drawers.len() && rem > 0i64 {
+            let di: u64 = drawers[c]
+            if !w.node_is_locked(di) {
+                let got: i64 = w.insert_item_any(di, item_hash, meta_id, max_stack, rem, simulate, true, cfg, tp, reg, ic)
+                moved += got
+                rem -= got
+            }
+            c += 1u64
+        }
+    }
+    moved
+}
+
+/// Inserts fluid into a controller (matching/locked tanks first, then empty tanks).
+pub fn FsWorld.controller_insert_fluid(
+    mut w: FsWorld,
+    ctrl_pos: BlockCoord,
+    fluid_hash: u64,
+    amount: i64,
+    simulate: bool,
+    cfg: FsConfig,
+    tp: TagPolicy,
+) -> i64 {
+    let refs: Vec<CtrlSlotRef> = w.controller_fluid_slots(ctrl_pos, cfg)
+    let rem: i64 = amount
+    let moved: i64 = 0i64
+    let i: u64 = 0u64
+    while i < refs.len() && rem > 0i64 {
+        let r: CtrlSlotRef = refs[i]
+        let t: FluidTank = w.nodes[r.node_idx].tanks[r.slot]
+        if t.fluid_hash == fluid_hash || (w.nodes[r.node_idx].locked && t.filter_hash == fluid_hash) {
+            let got: i64 = w.insert_fluid_tank(r.node_idx, r.slot, fluid_hash, rem, simulate, cfg, tp)
+            moved += got
+            rem -= got
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < refs.len() && rem > 0i64 {
+        let r: CtrlSlotRef = refs[j]
+        if w.nodes[r.node_idx].tanks[r.slot].fluid_hash == 0u64 {
+            let got: i64 = w.insert_fluid_tank(r.node_idx, r.slot, fluid_hash, rem, simulate, cfg, tp)
+            moved += got
+            rem -= got
+        }
+        j += 1u64
+    }
+    moved
+}
+
+/// Computes the exact upstream `Drawer.getAnalogOutputSignal` (`0..=15`).
+pub fn FsWorld.comparator_signal(w: FsWorld, ni: u64, cfg: FsConfig) -> u8 {
+    if ni >= w.nodes.len() { return 0u8 }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if !block_is_drawer(sp) { return 0u8 }
+    let creative: bool = w.nodes[ni].is_creative()
+    if sp.kind == .CompactingDrawer || sp.kind == .SimpleCompactingDrawer {
+        if creative && w.nodes[ni].comp_is_setup() { return 15u8 }
+        let amt: i64 = w.nodes[ni].comp_amount
+        if amt <= 0i64 { return 0u8 }
+        let cap: i64 = w.nodes[ni].comp_total_cap(cfg)
+        if cap <= 0i64 { return 1u8 }
+        let frac: f64 = amt.to_f64() / cap.to_f64()
+        let f: f64 = if frac > 1.0f64 { 1.0f64 } else { frac }
+        let v: i64 = (f * 14.0f64).to_i64() + 1i64
+        return if v > 15i64 { 15u8 } else { v.to_u8() }
+    }
+    if sp.kind == .FluidDrawer {
+        let n: u64 = sp.slots.to_u64()
+        let cap: i64 = w.nodes[ni].fluid_tank_capacity(cfg)
+        let full: f64 = 0.0f64
+        let has: bool = false
+        let i: u64 = 0u64
+        while i < n {
+            let t: FluidTank = w.nodes[ni].tanks[i]
+            if t.fluid_hash != 0u64 && (creative || t.amount > 0i64) {
+                has = true
+                if creative { full += 1.0f64 }
+                else if cap > 0i64 {
+                    let r: f64 = t.amount.to_f64() / cap.to_f64()
+                    full += if r > 1.0f64 { 1.0f64 } else { r }
+                }
+            }
+            i += 1u64
+        }
+        if !has { return 0u8 }
+        let v: i64 = ((full / n.to_f64()) * 14.0f64).to_i64() + 1i64
+        return if v > 15i64 { 15u8 } else { v.to_u8() }
+    }
+    if sp.kind == .EnderDrawer {
+        let e: EnderEntry = w.get_ender(w.nodes[ni].ender_freq)
+        if e.slot.is_empty() || e.slot.amount <= 0i64 { return 0u8 }
+        let cap: i64 = ender_slot_limit(e.slot.max_stack)
+        let r: f64 = if cap > 0i64 { e.slot.amount.to_f64() / cap.to_f64() } else { 0.0f64 }
+        let f: f64 = if r > 1.0f64 { 1.0f64 } else { r }
+        let v: i64 = (f * 14.0f64).to_i64() + 1i64
+        return if v > 15i64 { 15u8 } else { v.to_u8() }
+    }
+    // StandardDrawer.
+    let n: u64 = sp.slots.to_u64()
+    let full: f64 = 0.0f64
+    let has: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let bs: BigSlot = w.nodes[ni].slots[i]
+        if !bs.is_empty() && (creative || bs.amount > 0i64) {
+            has = true
+            if creative { full += 1.0f64 }
+            else {
+                let cap: i64 = w.nodes[ni].std_slot_limit(i, bs.max_stack, cfg)
+                if cap > 0i64 {
+                    let r: f64 = bs.amount.to_f64() / cap.to_f64()
+                    full += if r > 1.0f64 { 1.0f64 } else { r }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !has { return 0u8 }
+    let v: i64 = ((full / n.to_f64()) * 14.0f64).to_i64() + 1i64
+    if v > 15i64 { 15u8 } else { v.to_u8() }
+}
+
+/// Computes the exact upstream `EmitRedstoneBehavior.getRedstoneSignal` (`0..=15`)
+/// from the first installed `Redstone` utility upgrade.
+pub fn FsWorld.redstone_signal(w: FsWorld, ni: u64, cfg: FsConfig, ic: ItemCatalog, ids: IdCatalog) -> u8 {
+    if ni >= w.nodes.len() { return 0u8 }
+    let sp: BlockSpec = block_spec(w.nodes[ni].block_idx)
+    if !block_is_drawer(sp) { return 0u8 }
+    let i: u64 = 0u64
+    while i < sp.utility_upgrade_slots.to_u64() {
+        let u: UpgradeSlot = w.nodes[ni].utility_upgrades[i]
+        if u.kind == .Redstone {
+            let rs: u64 = u.target_slot.to_u64()
+            if sp.kind == .FluidDrawer {
+                if rs < sp.slots.to_u64() {
+                    let t: FluidTank = w.nodes[ni].tanks[rs]
+                    let cap: i64 = w.nodes[ni].fluid_tank_capacity(cfg)
+                    let amt: i64 = if t.fluid_hash != 0u64 && w.nodes[ni].is_creative() { FS_I32_MAX } else { t.amount }
+                    if cap <= 0i64 || amt <= 0i64 { return 0u8 }
+                    let v: i64 = ((amt.to_f64() * 15.0f64) / cap.to_f64()).to_i64()
+                    return if v > 15i64 { 15u8 } else if v < 0i64 { 0u8 } else { v.to_u8() }
+                }
+            } else if rs < sp.slots.to_u64() {
+                let (_ih, _im, _ms, amt, cap): (u64, u32, u16, i64, i64) = w.item_slot_view(ni, rs, cfg, ic, ids)
+                if cap <= 0i64 || amt <= 0i64 { return 0u8 }
+                let raw: i64 = ((amt.to_f64() * 14.0f64) / cap.to_f64()).to_i64()
+                let v: i64 = raw + (if raw > 0i64 { 1i64 } else { 0i64 })
+                return if v > 15i64 { 15u8 } else if v < 0i64 { 0u8 } else { v.to_u8() }
+            }
+        }
+        i += 1u64
+    }
+    0u8
+}
+
+/// Counts linked item drawers, fluid drawers, and extensions for a controller.
+pub fn FsWorld.controller_counts(w: FsWorld, ctrl_pos: BlockCoord) -> (u32, u32, u32) {
+    let .Some(ci) = w.find_node(ctrl_pos) else { return (0u32, 0u32, 0u32) }
+    let it: u32 = 0u32
+    let fl: u32 = 0u32
+    let ex: u32 = 0u32
+    let i: u64 = 0u64
+    while i < w.nodes[ci].connected.len() {
+        if w.find_node(w.nodes[ci].connected[i]) is .Some(di) {
+            let sp: BlockSpec = block_spec(w.nodes[di].block_idx)
+            if sp.kind == .ControllerExtension { ex += 1u32 }
+            else if sp.kind == .FluidDrawer { fl += 1u32 }
+            else if block_is_item_drawer(sp) { it += 1u32 }
+        }
+        i += 1u64
+    }
+    (it, fl, ex)
+}
+
+/// Returns `true` when an item is eligible for `ArmoryCabinet` insertion given
+/// its resolved `ItemDetails` facts (pure helper, matches `isCertifiedResource`).
+pub fn armory_is_certified(
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    tp: TagPolicy,
+    item_hash: u64,
+    max_stack: u16,
+    max_damage: u32,
+    enchant_count: u32,
+    is_container: bool,
+    is_equippable: bool,
+    is_jukebox: bool,
+    in_allow_tag: bool,
+) -> bool {
+    if item_hash == 0u64 || is_container { return false }
+    // Never allow nesting Functional Storage drawers or armory cabinets inside an Armory Cabinet.
+    if ids.find_block(item_hash) is .Some(bi) {
+        let sp: BlockSpec = block_spec(bi)
+        if block_is_drawer(sp) || sp.kind == .ArmoryCabinet { return false }
+    }
+    let id_s: str = ic.id_of(ids, item_hash)
+    if !id_s.is_empty() && (id_s.ends_with("shulker_box") || id_s.ends_with("bundle")) {
+        return false
+    }
+    if in_allow_tag || tp.armory_allow.contains(item_hash) { return true }
+    if max_stack > 1u16 { return false }
+    if max_damage > 0u32 || enchant_count > 0u32 || is_equippable || is_jukebox || item_hash == ids.mc_enchanted_book {
+        return true
+    }
+    if !id_s.is_empty() {
+        if id_s.starts_with("minecraft:music_disc_")
+            || id_s.ends_with("_horse_armor")
+            || id_s.ends_with("_nautilus_armor")
+            || id_s.ends_with("_harness")
+            || std.bytes.eq(id_s, "minecraft:saddle")
+            || std.bytes.eq(id_s, "minecraft:wolf_armor")
+            || std.bytes.eq(id_s, "minecraft:carved_pumpkin")
+        {
+            return true
+        }
+    }
+    false
+}
