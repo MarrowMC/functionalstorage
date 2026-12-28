@@ -185,11 +185,11 @@ test "simhost: PortIo item + fluid + CraftEval empty-drawer guard & framed & cop
     req_f.x = 0i32; req_f.y = 64i32; req_f.z = 0i32
     req_f.domain = marrow.PORT_DOMAIN_FLUID
     req_f.resource_hash = ids.fluid_lava
-    req_f.amount = 2500i64
+    req_f.amount = 2500i64 * resource.FLUID_UNITS_PER_MB
     marrow.sim_set_port_io_request(sim, .Some(req_f))
     provide { marrow.SimHost(sim) } { on_port_io() }
     let .Some(rep_f) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
-    assert rep_f.amount_or_total == 2500i64
+    assert rep_f.amount_or_total == 2500i64 * resource.FLUID_UNITS_PER_MB
 
     // CraftEval: storage_controller accepts empty oak_1, REJECTS filled oak_1!
     provide { marrow.SimHost(sim) } {
@@ -581,4 +581,123 @@ test "simhost: block break cancels on non-committed drop fault and preserves dro
     assert !marrow.sim_vanilla_drops_suppressed(sim)
     assert pt_dropped_count(sim, ctrl) == 0i64
     assert pt_dropped_count(sim, copper) == 1i64
+}
+
+test "issue_7_portbus_fluid_81_units_per_mb_and_conservation" {
+    // Overflow-safe boundary helpers.
+    assert pb_fluid_mb_to_units(0i64) == 0i64
+    assert pb_fluid_mb_to_units(-5i64) == 0i64
+    assert pb_fluid_mb_to_units(1000i64) == 81_000i64
+    assert pb_fluid_mb_to_units(FS_I32_MAX) == FS_I32_MAX * 81i64
+    assert pb_fluid_mb_to_units(resource.I64_MAX) == resource.I64_MAX
+    assert pb_fluid_units_to_mb(80i64) == 0i64
+    assert pb_fluid_units_to_mb(81i64) == 1i64
+    assert pb_fluid_units_to_mb(250i64) == 3i64
+    assert pb_fluid_units_to_mb(-81i64) == 0i64
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let f1: u64 = ids.block_hash(BLK_FLUID_1)
+    let south_sm: u32 = content.FACE_SOUTH.to_u32() << 8u32
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+    }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, f1, f1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Registered fluid endpoint capacity is in canonical units (FS_I32_MAX * 81).
+    let ep_key: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let .Some(epv) = marrow.sim_port_get(sim, ep_key) else { assert false; return }
+    assert epv.capacity == FS_I32_MAX * 81i64
+
+    // 1. Sub-mB INSERT (80 droplets) moves 0 and leaves the tank empty.
+    let ins_sub: marrow.PortIoRequest = marrow.port_io_request_empty()
+    ins_sub.op = marrow.PORT_IO_OP_INSERT
+    ins_sub.x = 0i32; ins_sub.y = 64i32; ins_sub.z = 0i32
+    ins_sub.domain = marrow.PORT_DOMAIN_FLUID
+    ins_sub.resource_hash = ids.fluid_water
+    ins_sub.amount = 80i64
+    marrow.sim_set_port_io_request(sim, .Some(ins_sub))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(r_sub) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert r_sub.amount_or_total == 0i64
+
+    // 2. Non-multiple INSERT (250 = 3 * 81 + 7) accepts exactly 243 units (3 mB), conserving 7 droplets.
+    let ins: marrow.PortIoRequest = ins_sub
+    ins.amount = 250i64
+    marrow.sim_set_port_io_request(sim, .Some(ins))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(r_ins) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert r_ins.amount_or_total == 243i64
+
+    // 3. QUERY reports 243 units and capacity = 32_000 * 81 (internal tank stays 3 mB).
+    let q: marrow.PortIoRequest = marrow.port_io_request_empty()
+    q.op = marrow.PORT_IO_OP_QUERY
+    q.slot_start = 0u32
+    q.x = 0i32; q.y = 64i32; q.z = 0i32
+    q.domain = marrow.PORT_DOMAIN_FLUID
+    q.amount = 8i64
+    marrow.sim_set_port_io_request(sim, .Some(q))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(r_q) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert r_q.amount_or_total == 1i64 && r_q.slots.len() == 1u64
+    assert r_q.slots[0u64].amount == 243i64
+    assert r_q.slots[0u64].capacity == 32_000i64 * 81i64
+
+    // 4. Sub-mB EXTRACT (80) returns 0; EXTRACT (100 = 81 + 19) returns 81 (1 mB), leaving 2 mB.
+    let ex: marrow.PortIoRequest = ins_sub
+    ex.op = marrow.PORT_IO_OP_EXTRACT
+    ex.amount = 80i64
+    marrow.sim_set_port_io_request(sim, .Some(ex))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(r_ex0) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert r_ex0.amount_or_total == 0i64
+
+    ex.amount = 100i64
+    marrow.sim_set_port_io_request(sim, .Some(ex))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(r_ex1) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert r_ex1.amount_or_total == 81i64
+
+    // 5. Fluid pusher/puller upgrades convert at the PortBus boundary and preserve fractional droplets.
+    let nb_key: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 0i32, content.FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, nb_key, 9u16, marrow.PORT_ACCESS_BOTH, ids.fluid_water, 0u32, 100i64, 200i64, 0u32)
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        let .Some(ni) = sl[0u64].world.find_node(BlockCoord.new(0i32, 0i32, 64i32, 0i32)) else { assert false; return }
+        assert sl[0u64].world.nodes[ni].tanks[0u64].amount == 2i64
+
+        // Pull from neighbor holding 100 droplets -> pulls 81 (1 mB), leaves 19 droplets in neighbor.
+        assert hk_move_fluids_upgrade(mut sl[0u64], ni, content.FACE_EAST, false, 1000i64)
+        assert sl[0u64].world.nodes[ni].tanks[0u64].amount == 3i64
+        let .Some(nb1) = marrow.sim_port_get(sim, nb_key) else { assert false; return }
+        assert nb1.amount == 19i64
+
+        // Pulling again with only 19 droplets (< 81) does nothing.
+        assert !hk_move_fluids_upgrade(mut sl[0u64], ni, content.FACE_EAST, false, 1000i64)
+        let .Some(nb2) = marrow.sim_port_get(sim, nb_key) else { assert false; return }
+        assert nb2.amount == 19i64
+
+        // Push into neighbor with 181 droplets of room (200 - 19 = 2 * 81 + 19) -> pushes 162 (2 mB).
+        assert hk_move_fluids_upgrade(mut sl[0u64], ni, content.FACE_EAST, true, 1000i64)
+        assert sl[0u64].world.nodes[ni].tanks[0u64].amount == 1i64
+        let .Some(nb3) = marrow.sim_port_get(sim, nb_key) else { assert false; return }
+        assert nb3.amount == 181i64
+
+        // Creative vending drawer reports FS_I32_MAX * 81 without overflow.
+        sl[0u64].world.nodes[ni].storage_upgrades[0u64].kind = .CreativeVending
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+    }
+    marrow.sim_set_port_io_request(sim, .Some(q))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+    let .Some(r_qc) = marrow.sim_take_port_io_reply(sim) else { assert false; return }
+    assert r_qc.slots[0u64].amount == FS_I32_MAX * 81i64
+    assert r_qc.slots[0u64].capacity == FS_I32_MAX * 81i64
+
+    provide { marrow.SimHost(sim) } { on_shutdown() }
 }

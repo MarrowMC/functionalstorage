@@ -1393,16 +1393,19 @@ priv fn hk_move_fluids_upgrade(mut st: FsLiveState, ni: u64, dir: u8, push: bool
         while t < sp.slots.to_u64() {
             let tk: FluidTank = st.world.nodes[ni].tanks[t]
             if tk.fluid_hash != 0u64 {
-                let (_fh, avail): (u64, i64) = st.world.extract_fluid_tank(ni, t, tk.fluid_hash, budget, true)
-                if avail > 0i64 {
-                    let fit: i64 = marrow.WorldWrite.port_insert(np.dim, np.x, np.y, np.z, opp, marrow.PORT_DOMAIN_FLUID, tk.fluid_hash, 0u32, avail, true)
-                    if fit > 0i64 {
-                        let (_f2, got): (u64, i64) = st.world.extract_fluid_tank(ni, t, tk.fluid_hash, fit, false)
-                        let put: i64 = marrow.WorldWrite.port_insert(np.dim, np.x, np.y, np.z, opp, marrow.PORT_DOMAIN_FLUID, tk.fluid_hash, 0u32, got, false)
-                        if put < got {
-                            let _ = st.world.insert_fluid_tank(ni, t, tk.fluid_hash, got - put, false, st.cfg, st.tags)
+                let (_fh, avail_mb): (u64, i64) = st.world.extract_fluid_tank(ni, t, tk.fluid_hash, budget, true)
+                if avail_mb > 0i64 {
+                    let fit_u: i64 = marrow.WorldWrite.port_insert(np.dim, np.x, np.y, np.z, opp, marrow.PORT_DOMAIN_FLUID, tk.fluid_hash, 0u32, pb_fluid_mb_to_units(avail_mb), true)
+                    let fit_mb: i64 = pb_fluid_units_to_mb(fit_u)
+                    if fit_mb > 0i64 {
+                        let (_f2, got_mb): (u64, i64) = st.world.extract_fluid_tank(ni, t, tk.fluid_hash, fit_mb, false)
+                        let got_u: i64 = pb_fluid_mb_to_units(got_mb)
+                        let put_u: i64 = marrow.WorldWrite.port_insert(np.dim, np.x, np.y, np.z, opp, marrow.PORT_DOMAIN_FLUID, tk.fluid_hash, 0u32, got_u, false)
+                        let used_mb: i64 = if put_u <= 0i64 { 0i64 } else { (put_u - 1i64) / resource.FLUID_UNITS_PER_MB + 1i64 }
+                        if used_mb < got_mb {
+                            let _ = st.world.insert_fluid_tank(ni, t, tk.fluid_hash, got_mb - used_mb, false, st.cfg, st.tags)
                         }
-                        return put > 0i64
+                        return put_u > 0i64
                     }
                 }
             }
@@ -1415,14 +1418,24 @@ priv fn hk_move_fluids_upgrade(mut st: FsLiveState, ni: u64, dir: u8, push: bool
         let i: u64 = 0u64
         while i < cnt {
             let sv: marrow.PortSlotView = page[i]
-            if sv.resource_hash != 0u64 && sv.amount > 0i64 {
-                let want: i64 = if sv.amount < budget { sv.amount } else { budget }
-                let fit: i64 = st.world.insert_fluid_any(ni, sv.resource_hash, want, true, st.cfg, st.tags)
-                if fit > 0i64 {
-                    let ex: i64 = marrow.WorldWrite.port_extract(np.dim, np.x, np.y, np.z, opp, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, fit, false)
-                    if ex > 0i64 {
-                        let _ = st.world.insert_fluid_any(ni, sv.resource_hash, ex, false, st.cfg, st.tags)
-                        return true
+            let avail_mb: i64 = pb_fluid_units_to_mb(sv.amount)
+            if sv.resource_hash != 0u64 && avail_mb > 0i64 {
+                let want_mb: i64 = if avail_mb < budget { avail_mb } else { budget }
+                let fit_mb: i64 = st.world.insert_fluid_any(ni, sv.resource_hash, want_mb, true, st.cfg, st.tags)
+                if fit_mb > 0i64 {
+                    let sim_ex_u: i64 = marrow.WorldWrite.port_extract(np.dim, np.x, np.y, np.z, opp, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, pb_fluid_mb_to_units(fit_mb), true)
+                    let pull_mb: i64 = pb_fluid_units_to_mb(sim_ex_u)
+                    if pull_mb > 0i64 {
+                        let ex_u: i64 = marrow.WorldWrite.port_extract(np.dim, np.x, np.y, np.z, opp, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, pb_fluid_mb_to_units(pull_mb), false)
+                        let ex_mb: i64 = pb_fluid_units_to_mb(ex_u)
+                        let rem_u: i64 = ex_u - pb_fluid_mb_to_units(ex_mb)
+                        if rem_u > 0i64 {
+                            let _ = marrow.WorldWrite.port_insert(np.dim, np.x, np.y, np.z, opp, marrow.PORT_DOMAIN_FLUID, sv.resource_hash, 0u32, rem_u, false)
+                        }
+                        if ex_mb > 0i64 {
+                            let _ = st.world.insert_fluid_any(ni, sv.resource_hash, ex_mb, false, st.cfg, st.tags)
+                            return true
+                        }
                     }
                 }
             }
