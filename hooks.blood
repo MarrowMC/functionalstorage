@@ -521,8 +521,41 @@ priv fn hk_sync_block_state(mut st: FsLiveState, ni: u64) needs { marrow.WorldRe
     }
 }
 
+priv fn hk_sync_pick_item(mut st: FsLiveState, ni: u64) needs { marrow.WorldWrite } {
+    if ni >= st.world.nodes.len() { return }
+    let pos: BlockCoord = st.world.nodes[ni].pos
+    let bidx: u32 = st.world.nodes[ni].block_idx
+    let sp: BlockSpec = block_spec(bidx)
+    let has_style: bool = !st.world.nodes[ni].frame.is_empty()
+    let is_drawer: bool = block_is_drawer(sp)
+    let has_tile: bool = is_drawer && !st.world.node_is_everything_empty(ni)
+    if !has_style && !has_tile {
+        let _ = marrow.WorldWrite.block_set_pick_item(pos.dim, pos.x, pos.y, pos.z, 0u64, 0u32)
+        return
+    }
+    let mid: u32 = if is_drawer {
+        let dcopy: DrawerNode = st.world.nodes[ni].copy_node()
+        st.meta.intern_drawer(dcopy, has_tile, st.ids, st.items)
+    } else {
+        st.meta.intern_frame(st.world.nodes[ni].frame, st.ids, st.items)
+    }
+    if mid == 0u32 || mid == marrow.META_ID_INVALID { return }
+    let .Some(lm) = st.meta.try_ensure_live_for_host(mid) else { return }
+    let _ = marrow.WorldWrite.block_set_pick_item(pos.dim, pos.x, pos.y, pos.z, st.ids.block_hash(bidx), lm)
+}
+
+priv fn hk_clear_all_pick_items(w: FsWorld) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < w.nodes.len() {
+        let p: BlockCoord = w.nodes[i].pos
+        let _ = marrow.WorldWrite.block_set_pick_item(p.dim, p.x, p.y, p.z, 0u64, 0u32)
+        i += 1u64
+    }
+}
+
 priv fn hk_sync_signals(mut st: FsLiveState, ni: u64, force_rs: bool) needs { marrow.WorldWrite } {
     if ni >= st.world.nodes.len() { return }
+    hk_sync_pick_item(mut st, ni)
     let sp: BlockSpec = block_spec(st.world.nodes[ni].block_idx)
     if !block_is_drawer(sp) { return }
     let pos: BlockCoord = st.world.nodes[ni].pos
@@ -2406,6 +2439,7 @@ priv fn hk_on_block_break(mut st: FsLiveState) needs { marrow.Core, marrow.World
         hk_close_screen_and_refund(mut st, now, true)
     }
     portbus_unregister_pos(mut st.ports, pos)
+    let _ = marrow.WorldWrite.block_set_pick_item(pos.dim, pos.x, pos.y, pos.z, 0u64, 0u32)
     marrow.WorldWrite.comparator_set(pos.dim, pos.x, pos.y, pos.z, 0u8)
     marrow.redstone_set_ex(pos.dim, pos.x, pos.y, pos.z, 0u8, 0u8, 0x3Fu8, 0u8)
     if !d.frame.is_empty() { hk_send_frame(st, pos, FrameData.empty()) }
@@ -2918,6 +2952,7 @@ priv fn hk_on_world_load(mut st: FsLiveState) needs { marrow.Core, marrow.WorldR
     st.last_clicks.clear()
     st.suppress_place.clear()
     st.render.invalidate_frames()
+    hk_clear_all_pick_items(st.world)
     portbus_unregister_all(mut st.ports)
 
     st.cfg = FsConfig.load_from_save()

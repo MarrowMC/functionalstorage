@@ -5,7 +5,7 @@
 - **Pinned tag / version:** `26.1-1.6.6` (branch `26.1.2`, Minecraft `26.1.2`)
 - **Pinned commit SHA:** `ed353f271174c501c17d446a7b0e2e031a0d6635`
 - **License:** MIT (`Copyright (c) 2021 Buuz135, Rid`, `LICENSE` blob `f414f865ce1550b6c40b551b4dfda10c8d1bc7a0`)
-- **Target:** Standalone vanilla Minecraft `26.4.1` on Marrow `v0.3.8` (`sdk: "^0.3.7"`, verified on `snap-bb690a97`, `SDK_SCHEMA_HASH = 0xEFD215AE648041DD`)
+- **Target:** Standalone vanilla Minecraft `26.4.1` on Marrow `v0.3.22` (`sdk: "^0.3.19"` for `WorldWrite.block_set_pick_item`; prior live E2E baseline `snap-bb690a97` / `v0.3.8`)
 - **Status:** `100%` complete (`0` `todo`, `0` `blocked`, `0` stubs).
 
 ## Summary Counts
@@ -97,4 +97,4 @@ Directional & redstone upgrades support: `onCraftedBy` default init (`EV_FLAG_IT
 - **Custom compacting path:** The 6 `custom_compacting` JSONs live under `data/functionalstorage/compacting/` (loaded via `Data.list_data_resources` and reloaded on `Data.data_revision()`) so vanilla `RecipeManager` does not log unknown-serializer errors under `--strict-logs`.
 - **Armory Cabinet drop vault:** Broken 4,096-slot Armory Cabinets store their contents in `FsWorld.armory_vaults` keyed by a `u64` `vault_id` inside `functionalstorage:armory_vault` `MCP1` (claimed once on Survival place, cloned on Creative place) to avoid `MCP1` packet overflow and duplication.
 - **Deferred P2 (`DrawerSpecialRenderer` 16x16 item-icon overlay):** `FramedSpecialRenderer` is implemented via `marrow:retextured` for all 10 framed blocks, and filled drawer contents render on hover via inline `TooltipCmdBuilder` item-icon strips and fluid lines (plus full 3D rendering in-world). Marrow does not yet expose a per-`ItemStack` `SpecialModelRenderer` for drawing tiny stored items/fluids directly on the 16x16 inventory/hand icon.
-- **Deferred P2 (`getCloneItemStack` `MCP1` on pick-block):** `MarrowBlock.getCloneItemStack` currently supports static `cloneItemHash` or `set_block_imitate` to a `BlockState`, not returning a per-position `meta_id`. Creative middle-click pick-block returns the base unframed/empty drawer item (same behavior as `MarrowMC/storagedrawers`), while breaking a drawer preserves full `MCP1` framing, upgrades, and contents.
+- **Pick-block (`getCloneItemStack` `MCP1`, `done`):** Wired via `WorldWrite.block_set_pick_item` (`sdk: "^0.3.19"`) in `hooks.blood` (`hk_sync_pick_item`) for framed/filled drawers, framed storage controllers, and framed controller extensions. Synced on placement, content/upgrade/config changes, `.PortIo`, `on_chunk_load`, and `on_world_load`, and cleared when emptied or broken.
