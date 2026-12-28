@@ -701,3 +701,93 @@ test "issue_7_portbus_fluid_81_units_per_mb_and_conservation" {
 
     provide { marrow.SimHost(sim) } { on_shutdown() }
 }
+
+priv fn pt_intern_frame_i10(mut st: FsLiveState, fd: FrameData) -> u32 {
+    st.meta.intern_frame(fd, st.ids, st.items)
+}
+
+test "issue_10_pick_block_preserves_framed_and_filled_drawers_and_controllers" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let oak1: u64 = ids.block_hash(0u32)
+    let fctrl: u64 = ids.block_hash(BLK_FRAMED_CONTROLLER)
+    let fext: u64 = ids.block_hash(BLK_FRAMED_EXTENSION)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let stone: u64 = content.id_hash_full("minecraft:stone")
+    let gold: u64 = content.id_hash_full("minecraft:gold_block")
+    let south_sm: u32 = content.FACE_SOUTH.to_u32() << 8u32
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+
+    let frame_mid: u32 = 0u32
+    let fd: FrameData = FrameData { side_hash: stone, front_hash: gold, divider_hash: stone }
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        let .Some(lease) = marrow.state_claim<std.Box<FsLiveState>>() { FsLiveState.new_boxed() } else { assert false; return }
+        let sl: [FsLiveState] = std.Box.view_of_mut<FsLiveState>(mut lease.value)
+        frame_mid = pt_intern_frame_i10(mut sl[0u64], fd)
+        marrow.state_release<std.Box<FsLiveState>>(move lease)
+    }
+    assert frame_mid != 0u32
+
+    // 1. Empty unframed drawer sets no pick-item override.
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, oak1, oak1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    assert marrow.sim_block_pick_item(sim, 0i32, 0i32, 64i32, 0i32) is .None
+
+    // 2. Filling the drawer via PortIo + server tick publishes (oak1, meta_id != 0).
+    let req_i: marrow.PortIoRequest = marrow.port_io_request_empty()
+    req_i.op = marrow.PORT_IO_OP_INSERT
+    req_i.x = 0i32; req_i.y = 64i32; req_i.z = 0i32
+    req_i.domain = marrow.PORT_DOMAIN_ITEM
+    req_i.resource_hash = dia
+    req_i.amount = 12i64
+    marrow.sim_set_port_io_request(sim, .Some(req_i))
+    provide { marrow.SimHost(sim) } {
+        on_port_io()
+        on_server_tick()
+    }
+    let .Some((ph, pm)) = marrow.sim_block_pick_item(sim, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    assert ph == oak1 && pm != 0u32 && pm != marrow.META_ID_INVALID
+
+    // 3. Framed controller and framed extension publish their framed meta_id on place.
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, fctrl, fctrl, frame_mid))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, pt_ev(20u16, 1u32, 3i32, 64i32, 0i32, content.FACE_SOUTH, south_sm, fext, fext, frame_mid))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    let .Some((ch, cm)) = marrow.sim_block_pick_item(sim, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+    let .Some((eh, em)) = marrow.sim_block_pick_item(sim, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
+    assert ch == fctrl && cm != 0u32
+    assert eh == fext && em != 0u32
+
+    // 4. Save, wipe simulated pick items, and reload -> overrides are re-applied.
+    provide { marrow.SimHost(sim) } {
+        on_world_save()
+        let _ = marrow.WorldWrite.block_set_pick_item(0i32, 0i32, 64i32, 0i32, 0u64, 0u32)
+        let _ = marrow.WorldWrite.block_set_pick_item(0i32, 2i32, 64i32, 0i32, 0u64, 0u32)
+        let _ = marrow.WorldWrite.block_set_pick_item(0i32, 3i32, 64i32, 0i32, 0u64, 0u32)
+        assert marrow.sim_block_pick_item(sim, 0i32, 2i32, 64i32, 0i32) is .None
+        on_world_load()
+    }
+    assert marrow.sim_block_pick_item(sim, 0i32, 0i32, 64i32, 0i32) is .Some(_)
+    assert marrow.sim_block_pick_item(sim, 0i32, 2i32, 64i32, 0i32) is .Some(_)
+    assert marrow.sim_block_pick_item(sim, 0i32, 3i32, 64i32, 0i32) is .Some(_)
+
+    // 5. Emptying the unframed drawer clears its override.
+    let req_e: marrow.PortIoRequest = req_i
+    req_e.op = marrow.PORT_IO_OP_EXTRACT
+    marrow.sim_set_port_io_request(sim, .Some(req_e))
+    provide { marrow.SimHost(sim) } {
+        on_port_io()
+        on_server_tick()
+    }
+    assert marrow.sim_block_pick_item(sim, 0i32, 0i32, 64i32, 0i32) is .None
+
+    // 6. Breaking the framed controller clears its override.
+    marrow.sim_set_event_context(sim, pt_ev(21u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, fctrl, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_break() }
+    assert marrow.sim_block_pick_item(sim, 0i32, 2i32, 64i32, 0i32) is .None
+
+    provide { marrow.SimHost(sim) } { on_shutdown() }
+}
