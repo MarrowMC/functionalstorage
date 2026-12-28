@@ -5,6 +5,8 @@
 ### Highlights
 
 - Fluid drawers and the fluid pusher and puller upgrades count fluids correctly with other mods. Before, amounts could be off by a factor of 81. ([#8](https://github.com/MarrowMC/functionalstorage/pull/8))
+- Drawers keep their frame, upgrades and contents when you pick them with the middle mouse button in Creative. ([#11](https://github.com/MarrowMC/functionalstorage/pull/11))
+- Requires Marrow `v0.3.19` or newer.
 
 **Full Changelog**: https://github.com/MarrowMC/functionalstorage/compare/v0.0.2...v0.0.3
 
