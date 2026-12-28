@@ -3,7 +3,7 @@
 Mod {
     id: "functionalstorage"
     name: "Functional Storage (Unofficial Marrow Port)"
-    version: "0.0.2"
+    version: "0.0.3"
     description: "Bulk item, compacting, fluid, ender, and framed drawers, wireless-linked storage controllers, 4,096-slot armory cabinet, linking and configuration tools, and automation upgrades. Unofficial Marrow port of Functional Storage."
     license: "MIT"
     authors: ["MarrowMC"]

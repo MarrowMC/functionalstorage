@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-28 v0.0.3
+
+### Highlights
+
+- Fluid drawers and the fluid pusher and puller upgrades count fluids correctly with other mods. Before, amounts could be off by a factor of 81. ([#8](https://github.com/MarrowMC/functionalstorage/pull/8))
+
+**Full Changelog**: https://github.com/MarrowMC/functionalstorage/compare/v0.0.2...v0.0.3
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights
