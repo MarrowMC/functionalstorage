@@ -37,7 +37,8 @@ priv fn pb_reg(mut eps: Vec<FsPortEndpoint>, pos: BlockCoord, domain: u64, filte
         }
         return
     }
-    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, marrow.PORT_ACCESS_BOTH, FS_I32_MAX) {
+    let reg_cap: i64 = if domain == marrow.PORT_DOMAIN_FLUID { pb_fluid_mb_to_units(FS_I32_MAX) } else { FS_I32_MAX }
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, marrow.PORT_ACCESS_BOTH, reg_cap) {
         let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, domain, want)
         eps.push(FsPortEndpoint { pos: pos, domain: domain, flags: want })
     }
@@ -468,8 +469,8 @@ priv fn pb_handle_fluid(
             let fh: u64 = if t.fluid_hash != 0u64 { t.fluid_hash } else if locked { t.filter_hash } else { 0u64 }
             page.push(marrow.PortSlotView {
                 resource_hash: fh,
-                amount: amt,
-                capacity: cap,
+                amount: pb_fluid_mb_to_units(amt),
+                capacity: pb_fluid_mb_to_units(cap),
                 meta_id: 0u32,
                 flags: marrow.PORT_FLAG_DYNAMIC | (if locked { marrow.PORT_FLAG_FILTERED } else { 0u32 }),
             })
@@ -479,45 +480,74 @@ priv fn pb_handle_fluid(
         return false
     }
     if req.op == marrow.PORT_IO_OP_INSERT {
-        let moved: i64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY {
+        let req_mb: i64 = pb_fluid_units_to_mb(req.amount)
+        if req_mb <= 0i64 {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        let moved_mb: i64 = if req.slot_start == marrow.PORT_IO_SLOT_ANY {
             if sp.kind == .FluidDrawer {
-                w.insert_fluid_any(ni, req.resource_hash, req.amount, req.simulate, cfg, tp)
+                w.insert_fluid_any(ni, req.resource_hash, req_mb, req.simulate, cfg, tp)
             } else if w.resolve_controller(pos) is .Some(cp) {
-                w.controller_insert_fluid(cp, req.resource_hash, req.amount, req.simulate, cfg, tp)
+                w.controller_insert_fluid(cp, req.resource_hash, req_mb, req.simulate, cfg, tp)
             } else {
                 0i64
             }
         } else if req.slot_start.to_u64() < refs.len() {
             let rf: CtrlSlotRef = refs[req.slot_start.to_u64()]
-            w.insert_fluid_tank(rf.node_idx, rf.slot, req.resource_hash, req.amount, req.simulate, cfg, tp)
+            w.insert_fluid_tank(rf.node_idx, rf.slot, req.resource_hash, req_mb, req.simulate, cfg, tp)
         } else {
             0i64
         }
-        let _ = marrow.port_io_reply_amount(moved)
-        return !req.simulate && moved > 0i64
+        let _ = marrow.port_io_reply_amount(pb_fluid_mb_to_units(moved_mb))
+        return !req.simulate && moved_mb > 0i64
     }
     if req.op == marrow.PORT_IO_OP_EXTRACT {
-        let moved: i64 = 0i64
+        let req_mb: i64 = pb_fluid_units_to_mb(req.amount)
+        if req_mb <= 0i64 {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        let moved_mb: i64 = 0i64
         if req.slot_start == marrow.PORT_IO_SLOT_ANY {
-            let rem: i64 = req.amount
+            let rem: i64 = req_mb
             let i: u64 = 0u64
             while i < refs.len() && rem > 0i64 {
                 let rf: CtrlSlotRef = refs[i]
                 let (_fh, got): (u64, i64) = w.extract_fluid_tank(rf.node_idx, rf.slot, req.resource_hash, rem, req.simulate)
-                moved += got
+                moved_mb += got
                 rem -= got
                 i += 1u64
             }
         } else if req.slot_start.to_u64() < refs.len() {
             let rf: CtrlSlotRef = refs[req.slot_start.to_u64()]
-            let (_fh, got): (u64, i64) = w.extract_fluid_tank(rf.node_idx, rf.slot, req.resource_hash, req.amount, req.simulate)
-            moved = got
+            let (_fh, got): (u64, i64) = w.extract_fluid_tank(rf.node_idx, rf.slot, req.resource_hash, req_mb, req.simulate)
+            moved_mb = got
         }
-        let _ = marrow.port_io_reply_amount(moved)
-        return !req.simulate && moved > 0i64
+        let _ = marrow.port_io_reply_amount(pb_fluid_mb_to_units(moved_mb))
+        return !req.simulate && moved_mb > 0i64
     }
     let _ = marrow.port_io_reply_amount(0i64)
     false
+}
+
+/// Converts internal millibuckets to canonical `PORT_DOMAIN_FLUID` units (`1 mB = 81`, saturating).
+@budget(max_heap_allocs: 0)
+pub fn pb_fluid_mb_to_units(mb: i64) -> i64 {
+    if mb <= 0i64 {
+        0i64
+    } else if mb > resource.I64_MAX / resource.FLUID_UNITS_PER_MB {
+        resource.I64_MAX
+    } else {
+        mb * resource.FLUID_UNITS_PER_MB
+    }
+}
+
+/// Converts canonical `PORT_DOMAIN_FLUID` units to whole internal millibuckets (`units / 81`),
+/// leaving any `< 81` remainder unmoved so callers conserve fractional droplets.
+@budget(max_heap_allocs: 0)
+pub fn pb_fluid_units_to_mb(units: i64) -> i64 {
+    if units <= 0i64 { 0i64 } else { units / resource.FLUID_UNITS_PER_MB }
 }
 
 @budget(max_heap_allocs: 0)
