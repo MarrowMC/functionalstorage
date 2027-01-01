@@ -53,7 +53,10 @@ test "defs: 52 blocks, 17 standalone items, unique hashes, valid MCNT" {
         assert h != 0u64
         assert seen.insert(h)
         assert ids.find_block(h) == .Some(i)
-        if block_spec(i).framed { framed_cnt += 1u32 }
+        let sp: BlockSpec = block_spec(i)
+        if sp.framed { framed_cnt += 1u32 }
+        // Every Functional Storage block handles right-click on all faces (no decorative trim blocks).
+        assert (def_make_block(sp).flags & content.BLK_CONSUME_USE_CLIENT) != 0u32
         i += 1u32
     }
     assert framed_cnt == 10u32

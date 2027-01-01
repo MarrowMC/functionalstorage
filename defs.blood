@@ -31,12 +31,13 @@ priv fn def_make_block(sp: BlockSpec) -> content.BlockDef {
         | content.BLK_EMITS_REDSTONE
         | content.BLK_NO_SUFFOCATE
         | content.BLK_NO_REDSTONE_CONDUCT
+        | content.BLK_CONSUME_USE_CLIENT
     let flags: u32 = if block_is_drawer(sp) {
         drawer_flags
     } else if sp.framed {
-        content.BLK_NO_SUFFOCATE
+        content.BLK_NO_SUFFOCATE | content.BLK_CONSUME_USE_CLIENT
     } else {
-        content.BLK_OPAQUE
+        content.BLK_OPAQUE | content.BLK_CONSUME_USE_CLIENT
     }
     let state_bits: u16 = if sp.twenty_four_way {
         content.STATE_FACING_6
